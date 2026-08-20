@@ -3,6 +3,7 @@
 > 2026-08-17 修订：补充各对照点的数值例子（2×2 注意力、3 维 LayerNorm/RMSNorm 对比、d=2 RoPE、2 维 SwiGLU vs ReLU FFN、top-k 辨析）。
 > 学习目标：把《Attention Is All You Need》(Vaswani et al. 2017) 里的每个元素，在 llama.cpp 里找到对应实现，看清「什么没变 / 什么变了 / 为什么变」。
 > 日期：2026-08-15 | 前置：读过 `00` 主流程与 `01` 解码器构图。
+> 数学/思想前置（生疏先读再回）：本文的 RoPE 用 `00c/A1`（欧拉/二维旋转）、梯度消失/Pre-LN 用 `00c/A2`（链式法则）、decoder-only 与「decoder-only=条件概率乘积」用 `00d/B1`、位置编码必要性用 `00d/B3`、训练 vs 推理视角用 `00d/B4`。
 > 结论先行：**数学骨架几乎 1:1 保留，但为了让「自回归推理」又快又省，工程上做了三件事——改归一化顺序(Pre-LN)、换激活(SwiGLU/RoPE)、加缓存(KV cache/flash-attn)，并砍掉了 encoder。**
 
 ---
