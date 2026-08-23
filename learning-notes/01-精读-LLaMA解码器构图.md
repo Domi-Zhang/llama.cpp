@@ -1,4 +1,4 @@
-# 精读：LLaMA 解码器构图（build_graph 内部）
+# 精读：LLaMA 解码器构图（build\_graph 内部）
 
 > 2026-08-17 修订：扩充为初学者详细版（公式推导+数值例子）。
 > 学习目标：理解一次前向的 transformer 计算图如何逐层构建，读完能对照源码讲清一层 transformer 的每一步。
@@ -6,30 +6,30 @@
 > 核心文件：`src/models/llama.cpp`（架构构图）+ `src/llama-graph.cpp`（构件辅助）
 > 前置：已读 `00-主流程`，知道 `decode()` -> `model.build_graph()`；了解 ggml 张量是列主序、`ne[0]` 是连续维（ne/nb 概念详见 `00a-张量与计算图基础`，未读可先记住"`ne` 是各维长度、`nb` 是各维步长，`ne[0]` 对应最内层连续维"）。
 
----
+***
 
 ## 0. 读者约定与符号
 
 本文假设你「会基本 C++ 和线性代数，知道注意力有 Q/K/V，但第一次读 llama.cpp 构图代码」。因此下文先约定符号，再上图，再逐环节讲。
 
-| 符号 | 含义 |
-|---|---|
-| `n_tokens` (`T`) | 本批要算的 token 数（一个 ubatch） |
-| `n_embd` | 隐藏维度（embedding 维） |
-| `n_head` (`H`) | Q 的注意力头数 |
-| `n_head_kv` (`H_kv`) | K/V 的注意力头数；GQA 时 `H_kv < H` |
-| `n_embd_head` (`d_h`) | 每头维度 = `n_embd / n_head` |
-| `n_embd_q` | `d_h * H`，Q 投影输出维 |
-| `n_embd_kv` | `d_h * H_kv`，K/V 投影输出维（单条 K 或 V） |
-| `n_embd_gqa` | GQA 下 K/V 在「Q 头视角」的等价维度 = `d_h * H`；但在权重里 K/V 只存 `n_embd_kv = d_h * H_kv` 份 |
-| `n_ff` | FFN 中间层维度 |
-| `n_vocab` | 词表大小 |
-| `n_layer` | transformer 层数 |
-| `eps` | RMSNorm 的数值稳定小量（`f_norm_rms_eps`，如 1e-5 / 1e-6） |
+| 符号                    | 含义                                                                          |
+| --------------------- | --------------------------------------------------------------------------- |
+| `n_tokens` (`T`)      | 本批要算的 token 数（一个 ubatch）                                                    |
+| `n_embd`              | 隐藏维度（embedding 维）                                                           |
+| `n_head` (`H`)        | Q 的注意力头数                                                                    |
+| `n_head_kv` (`H_kv`)  | K/V 的注意力头数；GQA 时 `H_kv < H`                                                 |
+| `n_embd_head` (`d_h`) | 每头维度 = `n_embd / n_head`                                                    |
+| `n_embd_q`            | `d_h * H`，Q 投影输出维                                                           |
+| `n_embd_kv`           | `d_h * H_kv`，K/V 投影输出维（单条 K 或 V）                                            |
+| `n_embd_gqa`          | GQA 下 K/V 在「Q 头视角」的等价维度 = `d_h * H`；但在权重里 K/V 只存 `n_embd_kv = d_h * H_kv` 份 |
+| `n_ff`                | FFN 中间层维度                                                                   |
+| `n_vocab`             | 词表大小                                                                        |
+| `n_layer`             | transformer 层数                                                              |
+| `eps`                 | RMSNorm 的数值稳定小量（`f_norm_rms_eps`，如 1e-5 / 1e-6）                             |
 
 形状写法：`[d0, d1, d2, ...]` 表示 ggml 张量 `ne[0]=d0, ne[1]=d1, ...`，`d0` 是连续维。`A·B` 表示矩阵乘；`⊙` 表示逐元素相乘（Hadamard 积）。
 
----
+***
 
 ## 一图总览：一个 LLaMA 层的计算图
 
@@ -60,7 +60,7 @@ h_out  = h_attn + W_down * ( SiLU(W_gate * RMSNorm(h_attn; γ_2)) ⊙ W_up * RMS
 
 其中 `RMSNorm(x; γ) = γ * x / sqrt(mean(x_i^2) + eps)`，`Attn` 是带因果 mask 的多头注意力，`⊙` 是逐元素乘。下面三件事（RMSNorm / SwiGLU / 残差）是初学者最容易卡住的点，先单独讲透，再回到代码。
 
----
+***
 
 ## 公式预备：RMSNorm、SwiGLU、残差（先讲数学，再讲代码）
 
@@ -97,6 +97,50 @@ y_i = γ_i * x_i / sqrt( (1/d) * Σ_j x_j^2 + eps )
 
 输出每维都是 `0.8`，这就是「逐元素乘以学习到的缩放」的效果。
 
+#### 直觉理解：RMSNorm 是「音量旋钮」，LayerNorm 是「标准分」
+
+先记住两个画面：
+
+- **RMSNorm = 音量旋钮**：`rms(x)` 在工程上就是**有效值**（root-mean-square，音频里的 RMS 响度归一化正是这么做的）。除以它就等于把整段信号的**响度**调到统一水平，**波形形状和直流偏移（整体平移）原样保留**，不去动它。
+- **LayerNorm = 标准分（z-score）**：`(x - μ)/σ` 告诉每个元素「我比组内平均高/低几个标准差」，输出天然**零中心**，像考试排名。
+
+一句话：**LayerNorm 先摆正（去均值）再调音量（除标准差）；RMSNorm 只调音量（除均方根），不摆正。**
+
+因此两者对「整体平移」的态度完全不同（这是数学上最本质的差异）：
+
+```
+x = (3,4,5)  vs  x' = (8,9,10)      # 只差一个常数偏移
+LayerNorm: 两者都 -> (-1.225, 0, 1.225)      # 完全相同：对平移免疫
+RMSNorm:   (0.735, 0.980, 1.225) vs (0.885, 0.996, 1.106)   # 不同：偏移被保留
+```
+
+另外注意：**归一化不等于限幅**。RMSNorm 输出可以大于 1（上面例子的 `1.6`），它固定的是**整体能量**（归一化后 `Σ yᵢ² = d`，方差≈1），而不是把每个元素压到 `[-1,1]`。个别元素大于 1 是正常且期望的，代表该维度相对整体能量的突出程度。
+
+#### RMS 具体怎么做到「只调音量、不摆正」
+
+核心就是：**用一个标量（rms）去除整个向量，而不是做减法**。
+
+`rms(x)` 是一个**标量**，名字即步骤：先平方（Root）、再求平均（Mean）、再开根（Square），得到的是一组数据「典型的幅度/有效值」——永远非负，只反映整体大小，和方向无关。所以 `y = x / rms` 等价于把每个元素**乘以同一个数 `1/rms`**。这一个统一缩放同时做到三件事：
+
+| 性质 | 结果 | 为什么 |
+|---|---|---|
+| 形状 / 比例 | 保留 | 每个元素乘同一个常数，`x_i / x_j` 不变 |
+| 直流偏移 | 保留（均值只是被缩小，不是归零） | 全程**没做减法** |
+| 能量 | 固定（新 rms = 1） | `rms(c·x) = c·rms(x)`，取 `c = 1/rms(x)` 恰好归一 |
+
+手算验证（沿用 `x = (3,4,5)`，`rms ≈ 4.08`，`1/rms ≈ 0.245`）：
+
+```
+y = (0.735, 0.980, 1.225)
+  比例 0.735:0.980:1.225 = 3:4:5        # 形状保留
+  均值 ≈ 0.98 > 0                       # 偏移保留（没被归零）
+  rms(y) = sqrt((0.735²+0.980²+1.225²)/3) = 1   # 能量归一
+```
+
+几何视角：把 `x` 看成 d 维空间的一个点，RMSNorm = 把这个点**沿径向缩放到「半径 √d 的球面」上**（方向不变、只改到球心的距离）。球心没动，偏移自然保留；而 LayerNorm 是**先把球心平移到数据中心（去均值）再缩放**，所以偏移被去掉。
+
+一句话总结：**RMSNorm 全程只做「乘法缩放」、不做「减法平移」，所以波形和偏移都保住，只把能量调到固定水平。**
+
 #### RMSNorm vs LayerNorm
 
 LayerNorm 公式（标准版）：
@@ -108,6 +152,7 @@ LayerNorm(x; γ, β) = γ * (x - μ) / sqrt(σ^2 + eps) + β
 ```
 
 差异：
+
 - LayerNorm **先减均值再除标准差**，RMSNorm **不减均值、只除均方根**。
 - LayerNorm 有两个可学习参数 `γ`（缩放）和 `β`（偏置），RMSNorm 只有 `γ`。
 - LayerNorm 要算 `μ`、再算 `σ^2`（两次规约）；RMSNorm 只算一次平方和（一次规约）。
@@ -118,6 +163,8 @@ LayerNorm(x; γ, β) = γ * (x - μ) / sqrt(σ^2 + eps) + β
 2. **省内存带宽**：归一化是个 memory-bound 算子，少读少写一次向量能显著提速。
 3. **效果相当**：经验上把 LayerNorm 的「减均值」去掉，模型质量几乎不下降（参考 RMSNorm 原论文，与 LayerNorm 持平）。
 4. **数值更稳**：当某些维度被激活函数推到很大的正值时，均方根永远为正、不为 0（加 eps 后），不容易出现极端缩放。
+
+> 直觉补充：为什么「只调音量」就够用？因为 RMSNorm 的输入来自激活函数（SiLU/GELU 等**非负输出**），向量天然带一个正的直流偏移。LayerNorm 会把这个偏移杀掉（零中心），RMSNorm 故意保留、只缩放。下一层完全可以用自己的 bias 把偏移学回来，所以「去不去中心」不是生死问题；真正必须防的是**信号能量随层深爆炸**——这恰恰是「只调音量」能解决的核心问题，代价只是少算一次「减均值」的规约。
 
 llama.cpp 的对应代码（`build_norm` 走 `LLM_NORM_RMS` 分支）：
 
@@ -138,7 +185,7 @@ ggml_tensor * llm_graph_context::build_norm(...) {
 
 `ggml_rms_norm` 内部一次性算出 `1/rms` 并逐元素乘 `x`，输出再点乘权重 `mw`。RMSNorm 路径里 `mb` 为 NULL（看 `llama.cpp:132-134`），所以不会加偏置。
 
----
+***
 
 ### B. SwiGLU（SiLU-Gated Linear Unit）
 
@@ -170,13 +217,15 @@ h_mid  = SiLU(h_gate) ⊙ h_up   # 逐元素：门控的 SiLU 与 up 的结果�
 h_out  = W_down * h_mid        # 降维回 n_embd
 ```
 
-#### SwiGLU 数值例子（n_ff=2，单个 token）
+#### SwiGLU 数值例子（n\_ff=2，单个 token）
 
-设 `x = [0.5, -0.5, 1.0]`（n_embd=3 为例），投影后：
+设 `x = [0.5, -0.5, 1.0]`（n\_embd=3 为例），投影后：
+
 - `h_up   = [2.0, 3.0]`
 - `h_gate = [1.0, -1.0]`
 
 则：
+
 - `SiLU(h_gate) = [SiLU(1.0), SiLU(-1.0)] = [0.7311, -0.2689]`
 - `SiLU(h_gate) ⊙ h_up = [0.7311 * 2.0, -0.2689 * 3.0] = [1.4622, -0.8067]`
 
@@ -207,7 +256,7 @@ case LLM_FFN_SILU:
 
 `ggml_swiglu_split(a, b)` 把 `SiLU(a) ⊙ b` 融合成单个算子，减少中间张量读写——这在 memory-bound 的 FFN 上能省可观的带宽。融合前后语义等价于「先 SiLU 再逐元素乘」。
 
----
+***
 
 ### C. 残差连接
 
@@ -223,7 +272,7 @@ case LLM_FFN_SILU:
 ∂y/∂x = I + ∂F/∂x
 ```
 
-也就是「直连通道 `I`」让梯度可以**不走 `F` 的雅可比**直接传回 `x`。即使 `∂F/∂x` 很小，`I` 仍能保证至少一份梯度传到上一层。这就是为什么 transformer 能堆到几十上百层。
+也就是「直连通道 `I`」让梯度可以**不走** **`F`** **的雅可比**直接传回 `x`。即使 `∂F/∂x` 很小，`I` 仍能保证至少一份梯度传到上一层。这就是为什么 transformer 能堆到几十上百层。
 
 #### 推理视角
 
@@ -231,7 +280,7 @@ case LLM_FFN_SILU:
 
 代码对应：`llama.cpp:178`（注意力后残差）和 `llama.cpp:220`（FFN 后残差），都是一句 `ggml_add`。
 
----
+***
 
 ## 一个 LLaMA 层：逐环节精讲（输入 -> 算子 -> 输出）
 
@@ -240,23 +289,25 @@ case LLM_FFN_SILU:
 
 ### 第 0 步：三个输入张量（层循环之外，先建一次）
 
-| 张量 | 代码 | 是什么 | 形状 |
-|---|---|---|---|
-| `inpL` | `build_inp_embd(model.tok_embd)`（`llama.cpp:108`；构件在 `llama-graph.cpp:1833`） | 本层输入 = token 嵌入（或上一层输出）。`build_inp_embd` 内部用 `ggml_get_rows(tok_embd, tokens)` 查表取行（`:1858`），或用 `inp->embd` 走向量路径（`:1887`），再用 `ggml_build_forward_select` 二选一（`:1893`） | `[n_embd, n_tokens]` |
-| `inp_pos` | `build_inp_pos()`（`llama.cpp:111`；构件 `:1922`） | 每个 token 的**绝对位置**，喂给 RoPE 生成旋转角。类型 I32 | `[n_tokens]`（I32；当 `n_pos_per_embd>1` 时是 `[n_tokens*n_pos_per_embd]`） |
-| `inp_attn` | `build_attn_inp_kv()`（`llama.cpp:119`；构件 `:2303`） | 预构好的「KV cache 容器」：内含 mask、cache 位置、索引等，供每层 attention 复用，避免重复构图 | 结构体（内含多个张量） |
+| 张量         | 代码                                                                           | 是什么                                                                                                                                                                    | 形状                                                                    |
+| ---------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `inpL`     | `build_inp_embd(model.tok_embd)`（`llama.cpp:108`；构件在 `llama-graph.cpp:1833`） | 本层输入 = token 嵌入（或上一层输出）。`build_inp_embd` 内部用 `ggml_get_rows(tok_embd, tokens)` 查表取行（`:1858`），或用 `inp->embd` 走向量路径（`:1887`），再用 `ggml_build_forward_select` 二选一（`:1893`） | `[n_embd, n_tokens]`                                                  |
+| `inp_pos`  | `build_inp_pos()`（`llama.cpp:111`；构件 `:1922`）                                | 每个 token 的**绝对位置**，喂给 RoPE 生成旋转角。类型 I32                                                                                                                                | `[n_tokens]`（I32；当 `n_pos_per_embd>1` 时是 `[n_tokens*n_pos_per_embd]`） |
+| `inp_attn` | `build_attn_inp_kv()`（`llama.cpp:119`；构件 `:2303`）                            | 预构好的「KV cache 容器」：内含 mask、cache 位置、索引等，供每层 attention 复用，避免重复构图                                                                                                         | 结构体（内含多个张量）                                                           |
 
 还有 `kq_scale`（`llama.cpp:122`）：`1/sqrt(n_embd_head)`（或超参 `f_attention_scale`），注意力缩放系数，层循环外算一次。
 
 ### 层循环内：8 步逐一说清楚
 
 **① Attn 归一化**（`llama.cpp:132` -> `build_norm :1154`）
+
 - 输入：`inpL [n_embd, n_tokens]`
 - 算子：`ggml_rms_norm`（RMSNorm，只除均方根、不减均值），再逐元素乘权重 `layer.attn_norm [n_embd]`
 - 输出：`cur [n_embd, n_tokens]`（归一化后的激活）
 - 作用：把每 token 的向量拉到稳定尺度，让后续 QKV 投影数值可控。详见前文「公式预备 A」。
 
 **② QKV 投影**（`llama.cpp:143` -> `build_qkv :1190`）
+
 - 输入：归一化 `cur [n_embd, n_tokens]`
 - 算子：一组 `build_lora_mm` 线性投影（= `ggml_mul_mat`，支持 LoRA 适配）
 - 两条路径（决定走哪条的是 `layer.wqkv` 是否存在，见 `llama-model.cpp:2694`）：
@@ -269,12 +320,14 @@ case LLM_FFN_SILU:
 - 作用：把每个 token 的 hidden 向量投影到 Q/K/V 三个语义空间，并按注意力头切分。设计细节见下文「代码设计讲解」。
 
 **③ RoPE**（`llama.cpp:146-156` -> `ggml_rope_ext`）
+
 - 输入：`Qcur`、`Kcur` + `inp_pos`；可选 `rope_factors`（Llama3 系列长文本缩放因子；Llama2 为 nullptr）
 - 算子：`ggml_rope_ext`（对 Q/K 的每个维度做分组旋转，角度由位置决定）
 - 输出：旋转后的 `Qcur`、`Kcur`（形状不变）
 - 作用：把**位置信息**注入 Q/K，让注意力能区分 token 先后顺序。（见下方「术语：RoPE」）
 
 **④ Attention（含 KV cache 读写）**（`llama.cpp:169` -> `build_attn :2311`）
+
 - 输入：旋转后 `Qcur/Kcur/Vcur` + `inp_attn`（mask/位置/索引）
 - 算子序列（`build_attn` `:2311` 的 KV cache 分支）：
   1. `cpy_k` / `cpy_v`（`ggml_set_rows`）：把**本批新 token** 的 K/V 写入 KV cache（`:2349-2350`）
@@ -285,16 +338,19 @@ case LLM_FFN_SILU:
 - 作用：**Q 来自新 token、K/V 来自缓存** -- 这就是 KV cache 让自回归能复用全部历史、且每步只算新 token 的原因。也是构图里最核心、最费算力的一段。
 
 **⑤ 残差连接**（`llama.cpp:178` -> `ggml_add`）
+
 - 输入：`attn_out` + `inpSA`（= 本层最开始的 `inpL`，即「Self-Attention 的输入」预留副本，`llama.cpp:129`）
 - 算子：`ggml_add`（逐元素相加）
 - 输出：`ffn_inp [n_embd, n_tokens]`
 - 作用：把注意力输出加回原始输入，形成残差，稳定深层网络训练（详见前文「公式预备 C」）。
 
 **⑥ FFN 归一化**（`llama.cpp:184` -> `build_norm` RMSNorm）
+
 - 输入：`ffn_inp`；权重 `layer.ffn_norm [n_embd]`
 - 输出：归一化 `cur`
 
 **⑦ FFN（前馈网络）**（`llama.cpp:189` -> `build_ffn :1267`）
+
 - 输入：归一化 `cur`；权重 `ffn_up / ffn_gate / ffn_down`
 - 算子（SwiGLU，`LLM_FFN_SILU + LLM_FFN_PAR`，关键行 `llama-graph.cpp:1305-1375`）：
   1. `up` 线性投影：`tmp = up·x`（维度扩到 FFN 中间层 `n_ff`，`:1305`）
@@ -305,6 +361,7 @@ case LLM_FFN_SILU:
 - 作用：逐 token 的非线性变换，是模型「记忆/计算知识」的主要容量。详见前文「公式预备 B」。**MoE 分支**：若该层有 `ffn_gate_inp`，改走 `build_moe_ffn`（`llama.cpp:203`，专家路由，见 `03` 专题）。
 
 **⑧ 残差连接**（`llama.cpp:220` -> `ggml_add`）
+
 - 输入：`ffn_out` + `ffn_inp`
 - 输出：`inpL [n_embd, n_tokens]` -> 进入下一层（`for il` 下一次迭代，`llama.cpp:227` 更新 `inpL`）
 
@@ -320,21 +377,23 @@ inpL ──RMS──▶ cur ──QKV──▶ {Qcur,Kcur,Vcur} ──RoPE──
 ```
 
 ### 输出头（所有层之后，`llama.cpp:229-244`）
+
 ```
 cur = inpL(最后一层输出)
    -> build_norm(cur, output_norm, RMS)      // result_norm [n_embd, n_tokens]（:231）
    -> build_lora_mm(model.output, cur)       // lm_head 线性投影 [n_vocab, n_tokens]（:240）
    -> res->t_logits                          // 最终 logits（:243）
 ```
+
 > 若 `output` 权重缺失，会复用 `tok_embd`（权重共享，`TENSOR_DUPLICATED`，见 `llama.cpp:44-46`）。
 
----
+***
 
 ## 代码设计讲解：为什么这么写
 
 这一节专门回答初学者最容易问的三个「为什么」。
 
-### 设计点 1：build_qkv 的 fused 与分列两条路径
+### 设计点 1：build\_qkv 的 fused 与分列两条路径
 
 llama.cpp 同一段 `build_qkv`（`llama-graph.cpp:1190`）支持两种权重布局：
 
@@ -364,7 +423,7 @@ if (layer.wqkv) {
 2. **kernel 启动开销**：每次 `ggml_mul_mat` 对应一个 kernel launch，3 次比 1 次多 2 个 launch。在短 batch（推理时的典型情况）下这个固定开销占比明显。
 3. **调度器更省心**：1 个图节点比 3 个图节点更容易让 `ggml_backend_sched` 找到好分片。
 
-但 fused 路径只在 GGUF 里**确实存了 `wqkv` 张量时**才走（`llama-model.cpp:2694` 的 `if (layer.wqkv)` 判断）。Qwen2.5 / Llama2 的官方 HF 权重是分开的 `q_proj/k_proj/v_proj`，所以默认走分列路径；llama.cpp 自己转换时若 fused（部分转换工具会自动合并），就走 fused。
+但 fused 路径只在 GGUF 里**确实存了** **`wqkv`** **张量时**才走（`llama-model.cpp:2694` 的 `if (layer.wqkv)` 判断）。Qwen2.5 / Llama2 的官方 HF 权重是分开的 `q_proj/k_proj/v_proj`，所以默认走分列路径；llama.cpp 自己转换时若 fused（部分转换工具会自动合并），就走 fused。
 
 #### `ggml_view_3d` 零拷贝切分为什么可行
 
@@ -386,7 +445,7 @@ fused qkv 的输出按 `n_embd_q | n_embd_kv | n_embd_kv` 顺序排布（即先 
 
 对比分列路径里的 `ggml_reshape_3d`（`:1254-1256`）：reshape 也是零拷贝的（只改 `ne`，`nb` 保持继承），但它**要求张量已经是按头紧挨着的连续布局**——分列路径三次独立 matmul 的输出天然连续，所以 reshape 即可，不需要 view 的 offset 偏移。
 
-### 设计点 2：build_lora_mm 为什么包一层
+### 设计点 2：build\_lora\_mm 为什么包一层
 
 `build_lora_mm`（`llama-graph.cpp:1085`）是 `ggml_mul_mat` 的薄包装：
 
@@ -414,13 +473,13 @@ ggml_tensor * llm_graph_context::build_lora_mm(ggml_tensor * w, ggml_tensor * cu
 
 包一层的原因：
 
-1. **LoRA 适配点统一**：所有线性层（QKV、wo、FFN 的 up/gate/down、lm_head）都可能挂 LoRA。如果每个调用点都手写「先 matmul 再叠加 LoRA」的 4 行代码，会有几十处重复。包一层后，业务代码只看到 `build_lora_mm(w, x)`，LoRA 透明叠加。
+1. **LoRA 适配点统一**：所有线性层（QKV、wo、FFN 的 up/gate/down、lm\_head）都可能挂 LoRA。如果每个调用点都手写「先 matmul 再叠加 LoRA」的 4 行代码，会有几十处重复。包一层后，业务代码只看到 `build_lora_mm(w, x)`，LoRA 透明叠加。
 2. **量化 scale 统一**：NVFP4 等量化格式需要附加 `w_s` scale 张量，这一步也统一进 `build_lora_mm`。
 3. **未来扩展**：要加新的适配器类型（如 IA3、DoRA），只改这一处即可。
 
 对没有加载 LoRA 的常见情况，循环为空，`build_lora_mm` 退化为单次 `ggml_mul_mat`，零额外开销。
 
-### 设计点 3：build_attn 把 KV cache 读写暴露为图节点
+### 设计点 3：build\_attn 把 KV cache 读写暴露为图节点
 
 `build_attn`（`llama-graph.cpp:2311`）把 `cpy_k/cpy_v`（写 cache）和 `get_k/get_v`（读 cache）都作为 `ggml_build_forward_expand` 加进图：
 
@@ -443,13 +502,14 @@ ggml_tensor * v = mctx_cur->get_v(ctx0, il);   // :2357
 - flash-attn 等 fused kernel 可以直接读 cache 视图（`ggml_view_4d` 零拷贝），不需要在 Python 层面拼装。
 - 对设备分离（CPU+GPU 混合）的部署，cache 的位置和读写顺序由调度器自动决定。
 
----
+***
 
 ## 完整形状演算：以 Qwen2.5-0.5B 为例
 
 > Qwen2.5-0.5B 官方 `config.json` 关键值：`hidden_size=896`、`num_attention_heads=14`、`num_key_value_heads=2`、`num_hidden_layers=24`、`intermediate_size=4864`、`vocab_size=151936`、`head_dim=64`、`rms_norm_eps=1e-6`、`rope_theta=1000000`（以官方 config 为准；`src/models/qwen2.cpp` 也是按这套参数加载的）。
 >
 > 推导出：
+>
 > - `n_embd = 896`、`n_head = 14`、`n_head_kv = 2`、`n_layer = 24`
 > - `n_embd_head = 896/14 = 64`
 > - `n_embd_q  = 64 * 14 = 896`
@@ -460,56 +520,57 @@ ggml_tensor * v = mctx_cur->get_v(ctx0, il);   // :2357
 
 下面表格以「单层 + 输出头」为单位，列出从 `inpL` 到 `logits` 每一步张量的形状。设本批 `n_tokens = T`（推理时 T 通常是 1，prefill 时是几十到几千）。
 
-| 步 | 代码位置 | 张量 | 形状 `[ne0, ne1, ne2, ne3]` | 元素数 |
-|---|---|---|---|---|
-| 输入 | `llama.cpp:108` | `inpL`（token 嵌入） | `[896, T]` | 896·T |
-| 层循环（每层 24 次重复，下面只写一层） | | | | |
-| ① Attn 归一化 | `llama.cpp:132` | `cur = attn_norm(inpL)` | `[896, T]` | 896·T |
-| ②a QKV 投影（分列，Qwen2.5 走这条） | `llama-graph.cpp:1224` | `wq·cur -> Qcur` | `[896, T]` | 896·T |
-| ②b | `:1234` | `wk·cur -> Kcur` | `[128, T]` | 128·T |
-| ②c | `:1244` | `wv·cur -> Vcur` | `[128, T]` | 128·T |
-| ②d reshape | `:1254-1256` | `Qcur` | `[64, 14, T]` | 896·T |
-| ②e reshape | `:1255` | `Kcur` | `[64, 2, T]` | 128·T |
-| ②f reshape | `:1256` | `Vcur` | `[64, 2, T]` | 128·T |
-| ②' 假如走 fused 路径（参考） | `:1204` | `wqkv·cur -> qkv` | `[896+128+128=1152, T]` | 1152·T |
-| ②'' fused 切 Q/K/V | `:1214-1221` | `Qcur/Kcur/Vcur` | 同上 `[64, 14, T] / [64, 2, T] / [64, 2, T]` | 同上 |
-| ③ RoPE | `llama.cpp:146/152` | `Qcur, Kcur`（旋转后，形状不变） | `[64, 14, T]`、`[64, 2, T]` | 896·T、128·T |
-| ④a 写 KV cache | `llama-graph.cpp:2349-2350` | `cpy_k(Kcur)`, `cpy_v(Vcur)` | 写入每层 cache `[64, 2, n_ctx]` | 128·n_ctx |
-| ④b 取历史 K/V | `:2356-2357` | `k = get_k(il)`, `v = get_v(il)` | `[64, 2, T_past+T]` | 128·(T_past+T) |
-| ④c Q·K^T | `build_attn_mha :2132` | `kq = K·Q^T` | `[T_past+T, 14, T]` | 14·T·(T_past+T) |
-| ④d softmax + mask + scale | `:2166` | `kq_soft_max` | `[T_past+T, 14, T]` | 14·T·(T_past+T) |
-| ④e 加权 V | `:2176` | `kqv = V·kq` | `[64, 14, T]` | 896·T |
-| ④f wo 投影 | `:2375` | `attn_out = wo·kqv` | `[896, T]` | 896·T |
-| ⑤ 残差 | `llama.cpp:178` | `ffn_inp = attn_out + inpSA` | `[896, T]` | 896·T |
-| ⑥ FFN 归一化 | `llama.cpp:184` | `cur = ffn_norm(ffn_inp)` | `[896, T]` | 896·T |
-| ⑦a FFN up | `llama-graph.cpp:1305` | `tmp = up·cur` | `[4864, T]` | 4864·T |
-| ⑦b FFN gate | `:1327` | `cur = gate·cur`（PAR） | `[4864, T]` | 4864·T |
-| ⑦c SwiGLU | `:1369` | `cur = SiLU(gate) ⊙ up` | `[4864, T]` | 4864·T |
-| ⑦d FFN down | `:1410` 附近 | `ffn_out = down·cur` | `[896, T]` | 896·T |
-| ⑧ 残差 | `llama.cpp:220` | `inpL = ffn_out + ffn_inp` | `[896, T]` | 896·T |
-| 重复 24 层 → 最后一层 `inpL` | | | `[896, T]` | 896·T |
-| 输出归一化 | `llama.cpp:231` | `result_norm = output_norm(inpL)` | `[896, T]` | 896·T |
-| lm_head | `llama.cpp:240` | `logits = output·result_norm` | `[151936, T]` | 151936·T |
+| 步                         | 代码位置                        | 张量                                | 形状 `[ne0, ne1, ne2, ne3]`                  | 元素数              |
+| ------------------------- | --------------------------- | --------------------------------- | ------------------------------------------ | ---------------- |
+| 输入                        | `llama.cpp:108`             | `inpL`（token 嵌入）                  | `[896, T]`                                 | 896·T            |
+| 层循环（每层 24 次重复，下面只写一层）     | <br />                      | <br />                            | <br />                                     | <br />           |
+| ① Attn 归一化                | `llama.cpp:132`             | `cur = attn_norm(inpL)`           | `[896, T]`                                 | 896·T            |
+| ②a QKV 投影（分列，Qwen2.5 走这条） | `llama-graph.cpp:1224`      | `wq·cur -> Qcur`                  | `[896, T]`                                 | 896·T            |
+| ②b                        | `:1234`                     | `wk·cur -> Kcur`                  | `[128, T]`                                 | 128·T            |
+| ②c                        | `:1244`                     | `wv·cur -> Vcur`                  | `[128, T]`                                 | 128·T            |
+| ②d reshape                | `:1254-1256`                | `Qcur`                            | `[64, 14, T]`                              | 896·T            |
+| ②e reshape                | `:1255`                     | `Kcur`                            | `[64, 2, T]`                               | 128·T            |
+| ②f reshape                | `:1256`                     | `Vcur`                            | `[64, 2, T]`                               | 128·T            |
+| ②' 假如走 fused 路径（参考）       | `:1204`                     | `wqkv·cur -> qkv`                 | `[896+128+128=1152, T]`                    | 1152·T           |
+| ②'' fused 切 Q/K/V         | `:1214-1221`                | `Qcur/Kcur/Vcur`                  | 同上 `[64, 14, T] / [64, 2, T] / [64, 2, T]` | 同上               |
+| ③ RoPE                    | `llama.cpp:146/152`         | `Qcur, Kcur`（旋转后，形状不变）            | `[64, 14, T]`、`[64, 2, T]`                 | 896·T、128·T      |
+| ④a 写 KV cache             | `llama-graph.cpp:2349-2350` | `cpy_k(Kcur)`, `cpy_v(Vcur)`      | 写入每层 cache `[64, 2, n_ctx]`                | 128·n\_ctx       |
+| ④b 取历史 K/V                | `:2356-2357`                | `k = get_k(il)`, `v = get_v(il)`  | `[64, 2, T_past+T]`                        | 128·(T\_past+T)  |
+| ④c Q·K^T                  | `build_attn_mha :2132`      | `kq = K·Q^T`                      | `[T_past+T, 14, T]`                        | 14·T·(T\_past+T) |
+| ④d softmax + mask + scale | `:2166`                     | `kq_soft_max`                     | `[T_past+T, 14, T]`                        | 14·T·(T\_past+T) |
+| ④e 加权 V                   | `:2176`                     | `kqv = V·kq`                      | `[64, 14, T]`                              | 896·T            |
+| ④f wo 投影                  | `:2375`                     | `attn_out = wo·kqv`               | `[896, T]`                                 | 896·T            |
+| ⑤ 残差                      | `llama.cpp:178`             | `ffn_inp = attn_out + inpSA`      | `[896, T]`                                 | 896·T            |
+| ⑥ FFN 归一化                 | `llama.cpp:184`             | `cur = ffn_norm(ffn_inp)`         | `[896, T]`                                 | 896·T            |
+| ⑦a FFN up                 | `llama-graph.cpp:1305`      | `tmp = up·cur`                    | `[4864, T]`                                | 4864·T           |
+| ⑦b FFN gate               | `:1327`                     | `cur = gate·cur`（PAR）             | `[4864, T]`                                | 4864·T           |
+| ⑦c SwiGLU                 | `:1369`                     | `cur = SiLU(gate) ⊙ up`           | `[4864, T]`                                | 4864·T           |
+| ⑦d FFN down               | `:1410` 附近                  | `ffn_out = down·cur`              | `[896, T]`                                 | 896·T            |
+| ⑧ 残差                      | `llama.cpp:220`             | `inpL = ffn_out + ffn_inp`        | `[896, T]`                                 | 896·T            |
+| 重复 24 层 → 最后一层 `inpL`     | <br />                      | <br />                            | `[896, T]`                                 | 896·T            |
+| 输出归一化                     | `llama.cpp:231`             | `result_norm = output_norm(inpL)` | `[896, T]`                                 | 896·T            |
+| lm\_head                  | `llama.cpp:240`             | `logits = output·result_norm`     | `[151936, T]`                              | 151936·T         |
 
 **几个值得记住的数字**（Qwen2.5-0.5B，T=1，单层）：
 
-- 注意力 `Q·K^T` 元素数 = `14 * 1 * (T_past+1)`，T_past 较大时主导是 cache 长度。
+- 注意力 `Q·K^T` 元素数 = `14 * 1 * (T_past+1)`，T\_past 较大时主导是 cache 长度。
 - FFN 中间层 4864 比 hidden 896 大 5.4 倍，这是 SwiGLU FFN 的「升维-非线性-降维」容量来源。
 - 单层 forward 一共约 `896*T + 1152*T (QKV) + 896*T (wo) + 4864*T (up) + 4864*T (gate) + 4864*T (down) ≈ 17536*T` 个矩阵乘法参与计算的元素（不含 attention 的 score），FFN 占了 83% —— 这也是为什么大模型推理时 FFN 是访存瓶颈之一。
 - KV cache 每层每 token 占 `128*2 = 256` 个元素；24 层全装满 32K 上下文需要 `24 * 256 * 32768 * 2 字节(f16) ≈ 384 MB` 显存——这就是 GQA 把 `n_head_kv` 从 14 砍到 2 带来的 7 倍节省。
 
----
+***
 
 ## 构图源码（`src/models/llama.cpp:98` 的 `graph<embed>::graph`）
 
 ### 0) 三个图输入（先建输入张量）
+
 对应 `build_graph` 里最前面几行：
 
-| 输入 | 构件 | 是什么 | 形状 |
-|---|---|---|---|
-| `inpL` | `build_inp_embd(model.tok_embd)`（`llama.cpp:108`） | token 查表嵌入；支持 token 或向量两条路径二选一（`ggml_build_forward_select`，`:1893`） | `[n_embd, n_tokens]` |
-| `inp_pos` | `build_inp_pos()`（`llama.cpp:111`） | 每个 token 的位置，喂给 RoPE | `[n_pos_per_embd * n_tokens]` |
-| `inp_attn` | `build_attn_inp_kv()`（`llama.cpp:119`） | 预计算好 KV cache 相关的 mask / 位置 / 索引，一个「容器」供 attention 复用 | 结构体（内含多个张量） |
+| 输入         | 构件                                                | 是什么                                                                 | 形状                            |
+| ---------- | ------------------------------------------------- | ------------------------------------------------------------------- | ----------------------------- |
+| `inpL`     | `build_inp_embd(model.tok_embd)`（`llama.cpp:108`） | token 查表嵌入；支持 token 或向量两条路径二选一（`ggml_build_forward_select`，`:1893`） | `[n_embd, n_tokens]`          |
+| `inp_pos`  | `build_inp_pos()`（`llama.cpp:111`）                | 每个 token 的位置，喂给 RoPE                                                | `[n_pos_per_embd * n_tokens]` |
+| `inp_attn` | `build_attn_inp_kv()`（`llama.cpp:119`）            | 预计算好 KV cache 相关的 mask / 位置 / 索引，一个「容器」供 attention 复用               | 结构体（内含多个张量）                   |
 
 > 设计要点：KV mask、位置偏移等**在层循环前算一次**，每层 attention 直接引用，避免重复构图。
 
@@ -518,19 +579,23 @@ ggml_tensor * v = mctx_cur->get_v(ctx0, il);   // :2357
 每层内部按顺序做以下 8 步，产物 `inpL` 传给下一层：
 
 **① Attn 归一化** `build_norm(..., LLM_NORM_RMS)`（`llama.cpp:132`）
+
 - 输入：`inpL`；输出：归一化后的 `cur`
 - RMSNorm（无均值，只除方差），权重 `attn_norm`
 
 **② QKV 投影** `build_qkv(layer, cur, ...)`（`llama.cpp:143` -> 构件 `llama-graph.cpp:1190`）
+
 - 输入：归一化 `cur`；输出：`Qcur/Kcur/Vcur`
 - 两条路径：fused `wqkv`（一次 matmul 出全部，再 view 切分）或分列 `wq/wk/wv`
 - 每个都过 `build_lora_mm`（支持 LoRA 适配）
 
 **③ RoPE** `ggml_rope_ext(Qcur/Kcur, inp_pos, rope_factors, ...)`（`llama.cpp:146/152`）
+
 - 输入：Q/K + 位置；输出：旋转后的 Q/K
 - 位置编码注入；`rope_factors` 对 Llama3 系列（long/short/freqs）可为空
 
 **④ Attention（含 KV cache 读写）** `build_attn(inp_attn, ...)`（`llama.cpp:169` -> 构件 `llama-graph.cpp:2311`）
+
 - 输入：Q/K/V + `inp_attn`；输出：`attn_out`
 - 关键动作：
   1. `cpy_k/cpy_v` 把新 token 的 K/V **写入** KV cache（`llama-graph.cpp:2349-2350`）
@@ -539,20 +604,24 @@ ggml_tensor * v = mctx_cur->get_v(ctx0, il);   // :2357
 - 这是「K/V 来自缓存、Q 来自新 token」的核心，也是 KV cache 让自回归能重复利用历史的原因
 
 **⑤ 残差 + 注意力输出** `ggml_add(attn_out, inpSA)` -> `ffn_inp`（`llama.cpp:178`）
+
 - 残差连接，稳定深层训练/推理
 
 **⑥ FFN 归一化** `build_norm(ffn_inp, ffn_norm, LLM_NORM_RMS)`（`llama.cpp:184`）
 
 **⑦ FFN（前馈网络）** `build_ffn(...)`（`llama.cpp:189` -> 构件 `llama-graph.cpp:1267`）
+
 - 输入：归一化 `ffn_inp`；输出：`ffn_out`
 - 结构：`up` 线性 -> SiLU 门控(`gate`) -> 逐元素乘 -> `down` 线性（SwiGLU）
 - 参数 `LLM_FFN_SILU, LLM_FFN_PAR` 指定激活与并行结构
 - **MoE 分支**：若 `ffn_gate_inp` 存在，改走 `build_moe_ffn`（`llama.cpp:203`，路由器 softmax 选 top-k 专家，构件 `:1454`/`:1496`）
 
 **⑧ 残差** `ggml_add(ffn_out, ffn_inp)` -> `inpL`（`llama.cpp:220`）
+
 - 层循环结束，`inpL` 进入下一层（`:227`）
 
 ### 2) 输出头（`llama.cpp:229-244`）
+
 ```
 cur = inpL
     -> build_norm(..., output_norm, LLM_NORM_RMS)   // result_norm（:231）
@@ -562,25 +631,25 @@ cur = inpL
 
 > 技巧：`output` 权重若缺失，会复用 `tok_embd`（权重共享，`load_arch_tensors` 里 `TENSOR_DUPLICATED`，见 `llama.cpp:44-46`）。
 
----
+***
 
 ## 关键构件（`llama-graph.cpp` 里的辅助函数）
 
-| 构件 | 行号 | 作用 |
-|---|---|---|
-| `build_lora_mm` | 1085 | 基础 matmul + NVFP4 scale + LoRA 适配叠加（所有线性层共用） |
-| `build_norm` | 1154 | 归一化（RMS / LayerNorm / GroupNorm） |
-| `build_qkv` | 1190 | QKV 投影（fused 或分列） |
-| `build_ffn` | 1267 | 标准 FFN（SwiGLU/GeGLU/ReGLU 等） |
-| `build_moe_ffn` | 1454 / 1496 | MoE FFN（专家路由），两个重载 |
-| `build_attn_mha` | 2066 | 核心多头注意力算子组合（flash 或拆分实现） |
-| `build_attn`（KV cache 版） | 2311 | 注意力 + KV cache 读写编排 |
-| `build_attn`（no-cache 版） | 2226 | 无 cache 的注意力（嵌入模型用） |
-| `build_attn_inp_kv` | 2303 | 预构 KV cache 输入容器（mask/索引） |
-| `build_inp_embd` | 1833 | token 查表得嵌入；token/向量双路径 |
-| `build_inp_pos` | 1922 | 位置张量 |
+| 构件                       | 行号          | 作用                                           |
+| ------------------------ | ----------- | -------------------------------------------- |
+| `build_lora_mm`          | 1085        | 基础 matmul + NVFP4 scale + LoRA 适配叠加（所有线性层共用） |
+| `build_norm`             | 1154        | 归一化（RMS / LayerNorm / GroupNorm）             |
+| `build_qkv`              | 1190        | QKV 投影（fused 或分列）                            |
+| `build_ffn`              | 1267        | 标准 FFN（SwiGLU/GeGLU/ReGLU 等）                 |
+| `build_moe_ffn`          | 1454 / 1496 | MoE FFN（专家路由），两个重载                           |
+| `build_attn_mha`         | 2066        | 核心多头注意力算子组合（flash 或拆分实现）                     |
+| `build_attn`（KV cache 版） | 2311        | 注意力 + KV cache 读写编排                          |
+| `build_attn`（no-cache 版） | 2226        | 无 cache 的注意力（嵌入模型用）                          |
+| `build_attn_inp_kv`      | 2303        | 预构 KV cache 输入容器（mask/索引）                    |
+| `build_inp_embd`         | 1833        | token 查表得嵌入；token/向量双路径                      |
+| `build_inp_pos`          | 1922        | 位置张量                                         |
 
----
+***
 
 ## 读图小结（为什么构图是「理解性能的钥匙」）
 
@@ -590,32 +659,32 @@ cur = inpL
 4. **构图与执行解耦**：架构代码只负责「搭图」，真正算力在 `ggml_backend_sched_graph_compute_async`。
 5. **形状与算子选择决定性能**：`build_qkv` 选 fused 还是分列、`build_attn_mha` 选 flash 还是拆分、`ggml_swiglu_split` 是否融合，都直接影响 kernel 数量和访存量。
 
----
+***
 
 ## 术语解释（inp、RoPE 等）
 
-| 术语 | 全称/含义 | 在本文件里的位置 |
-|---|---|---|
-| **inpL** | **input of Layer**，每一层的输入张量。第一层=token 嵌入，之后每层循环末尾被更新为本层输出 | 层顶创建、`:227` 更新 |
-| **inp_pos** | **input position**，位置输入，token 的绝对位置号，RoPE 用它生成旋转角 | `build_inp_pos` |
-| **inp_attn** | **input attention**，预计算的注意力容器（mask/位置/索引），各层共享复用 | `build_attn_inp_kv` |
-| **inpSA / inp_embd** | **inp**ut **S**elf-**A**ttention：残差里被加的那个「原始输入副本」；同族命名 `inp_embd` 是起点的嵌入输入 | `:129` `:178` |
-| **cur** | **current**，当前流水线里正在计算的那个张量（临时变量，随环节不断被覆盖） | 全程 |
-| **Q/K/V** | **Query/Key/Value**，注意力三件套：Q=「我想找什么」，K=「我有什么特征」，V=「我携带的内容」 | ②③④ |
-| **RoPE** | **Rotary Position Embedding**，旋转位置编码。把 Q/K 的相邻两维当复平面，按「位置×基频」旋转；位置差越大、因果方向越明确，让注意力感知 token 顺序。**只对 Q/K 做、对 V 不做** | ③ |
-| **RMSNorm** | **Root Mean Square Norm**，只除以均方根、不居中（不减均值）的归一化，比 LayerNorm 省内存 | ①⑥；详见「公式预备 A」 |
-| **SiLU / Swish** | `x * sigmoid(x)`，平滑可导的激活函数，SwiGLU 的门控核心 | 「公式预备 B」 |
-| **SwiGLU** | **SiLU × Gated Linear Unit**，`SiLU(gate(x)) ⊙ up(x)` 再 `down` 投影的 FFN 变体，LLaMA 标配 | ⑦；详见「公式预备 B」 |
-| **KV cache** | **Key-Value 缓存**，把历史 token 的 K/V 存起来，下次自回归只算新 token 的 Q、复用历史 K/V | ④ |
-| **GQA** | **Grouped-Query Attention**，多个 Q 头共享一组 K/V 头（`n_head > n_head_kv`），省缓存省算力 | ②④；详见下方补注 |
-| **MHA / MQA** | Multi-Head Attention（`n_head_kv == n_head`）/ Multi-Query Attention（`n_head_kv == 1`，所有 Q 头共享一组 K/V），GQA 是介于两者之间的折中 | ②④ |
-| **residual** | 残差连接，把子层输出加回输入，`x + F(x)` | ⑤⑧；详见「公式预备 C」 |
-| **kq_scale** | K·Q^T 的缩放系数 `1/sqrt(n_embd_head)`，防点积过大导致 softmax 饱和 | 层外预算 `llama.cpp:122` |
-| **logits** | 输出层未归一化的原始分数 `[n_vocab, n_tokens]`，采样器拿它选下一个 token | 输出头 |
-| **ubatch** | 一个 micro-batch，`n_tokens` 个 token 一起算的单位 | 形状约定 |
-| **fused / 分列** | fused = 一次大 matmul 出 QKV 再 view 切分；分列 = 三次小 matmul | ②；详见「代码设计讲解」 |
-| **ne / nb** | ggml 张量的「每维长度 / 每维步长」描述符；`ne[0]` 是连续维。详见 `00a-张量与计算图基础` | 设计点 1 |
-| **LoRA** | **Low-Rank Adaptation**，把权重增量分解为 `b·a` 两个小矩阵，推理时叠加到主权重上 | `build_lora_mm` |
+| 术语                    | 全称/含义                                                                                                              | 在本文件里的位置             |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------- |
+| **inpL**              | **input of Layer**，每一层的输入张量。第一层=token 嵌入，之后每层循环末尾被更新为本层输出                                                          | 层顶创建、`:227` 更新       |
+| **inp\_pos**          | **input position**，位置输入，token 的绝对位置号，RoPE 用它生成旋转角                                                                  | `build_inp_pos`      |
+| **inp\_attn**         | **input attention**，预计算的注意力容器（mask/位置/索引），各层共享复用                                                                   | `build_attn_inp_kv`  |
+| **inpSA / inp\_embd** | **inp**ut **S**elf-**A**ttention：残差里被加的那个「原始输入副本」；同族命名 `inp_embd` 是起点的嵌入输入                                         | `:129` `:178`        |
+| **cur**               | **current**，当前流水线里正在计算的那个张量（临时变量，随环节不断被覆盖）                                                                         | 全程                   |
+| **Q/K/V**             | **Query/Key/Value**，注意力三件套：Q=「我想找什么」，K=「我有什么特征」，V=「我携带的内容」                                                         | ②③④                  |
+| **RoPE**              | **Rotary Position Embedding**，旋转位置编码。把 Q/K 的相邻两维当复平面，按「位置×基频」旋转；位置差越大、因果方向越明确，让注意力感知 token 顺序。**只对 Q/K 做、对 V 不做**  | ③                    |
+| **RMSNorm**           | **Root Mean Square Norm**，只除以均方根、不居中（不减均值）的归一化，比 LayerNorm 省内存                                                     | ①⑥；详见「公式预备 A」        |
+| **SiLU / Swish**      | `x * sigmoid(x)`，平滑可导的激活函数，SwiGLU 的门控核心                                                                            | 「公式预备 B」             |
+| **SwiGLU**            | **SiLU × Gated Linear Unit**，`SiLU(gate(x)) ⊙ up(x)` 再 `down` 投影的 FFN 变体，LLaMA 标配                                  | ⑦；详见「公式预备 B」         |
+| **KV cache**          | **Key-Value 缓存**，把历史 token 的 K/V 存起来，下次自回归只算新 token 的 Q、复用历史 K/V                                                   | ④                    |
+| **GQA**               | **Grouped-Query Attention**，多个 Q 头共享一组 K/V 头（`n_head > n_head_kv`），省缓存省算力                                          | ②④；详见下方补注            |
+| **MHA / MQA**         | Multi-Head Attention（`n_head_kv == n_head`）/ Multi-Query Attention（`n_head_kv == 1`，所有 Q 头共享一组 K/V），GQA 是介于两者之间的折中 | ②④                   |
+| **residual**          | 残差连接，把子层输出加回输入，`x + F(x)`                                                                                          | ⑤⑧；详见「公式预备 C」        |
+| **kq\_scale**         | K·Q^T 的缩放系数 `1/sqrt(n_embd_head)`，防点积过大导致 softmax 饱和                                                               | 层外预算 `llama.cpp:122` |
+| **logits**            | 输出层未归一化的原始分数 `[n_vocab, n_tokens]`，采样器拿它选下一个 token                                                                 | 输出头                  |
+| **ubatch**            | 一个 micro-batch，`n_tokens` 个 token 一起算的单位                                                                           | 形状约定                 |
+| **fused / 分列**        | fused = 一次大 matmul 出 QKV 再 view 切分；分列 = 三次小 matmul                                                                 | ②；详见「代码设计讲解」         |
+| **ne / nb**           | ggml 张量的「每维长度 / 每维步长」描述符；`ne[0]` 是连续维。详见 `00a-张量与计算图基础`                                                            | 设计点 1                |
+| **LoRA**              | **Low-Rank Adaptation**，把权重增量分解为 `b·a` 两个小矩阵，推理时叠加到主权重上                                                            | `build_lora_mm`      |
 
 ### 补注：GQA 为什么 `n_head_kv` 可以小于 `n_head`，共享怎么实现
 
@@ -626,12 +695,14 @@ cur = inpL
 1. **显式 repeat**：在 `build_attn_mha` 前用 `ggml_repeat` 把 K/V 从 `[d_h, 2, T]` 扩成 `[d_h, 14, T]`，然后按普通 MHA 算。简单但费显存。
 2. **隐式 broadcast / 在 kernel 内处理**：后端 kernel 在算 `Q·K^T` 时，根据 `n_head / n_head_kv` 的比例直接定位到对应的 K 头，不显式复制。llama.cpp 在多数后端用这种更省内存的方式（具体见 `02-精读-Attention构图`）。
 
-无论哪种实现，**权重和 KV cache 都只存 `n_head_kv` 份**，因此 KV cache 体积直接缩小 `n_head / n_head_kv` 倍。Qwen2.5-0.5B 这个比例是 7，所以同样上下文长度下显存占用是 MHA 的 1/7——这对长上下文推理是巨大优势，是 GQA 在现代 LLM 里几乎成为默认选项的原因。
+无论哪种实现，**权重和 KV cache 都只存** **`n_head_kv`** **份**，因此 KV cache 体积直接缩小 `n_head / n_head_kv` 倍。Qwen2.5-0.5B 这个比例是 7，所以同样上下文长度下显存占用是 MHA 的 1/7——这对长上下文推理是巨大优势，是 GQA 在现代 LLM 里几乎成为默认选项的原因。
 
----
+***
 
 ## 追问方向（可选下一步）
+
 - 深入 `build_attn_mha`：flash-attention 融合、`kq_mask` 因果掩码如何实现（`02-精读-Attention构图`）
 - 深入 `build_moe_ffn`：路由器 + top-k 选择 + 专家权重组合（`03-精读-MoE-FFN构图`）
 - 深入 KV cache：`src/llama-kv-cache.cpp` 的分配/复用/上下文回收（对应 `04-KV cache` 专题）
 - 深入 RoPE：旋转矩阵的复平面推导、`rope_factors` 与 YaRN 长文本外推（`15-Transformer论文与llama.cpp实现对照`）
+
