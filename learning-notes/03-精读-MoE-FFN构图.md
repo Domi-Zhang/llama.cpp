@@ -4,6 +4,7 @@
 > 前置：已读 `01`，知道 MoE 分支在 `build_ffn` 的 else 分支触发。
 > 触发条件：`layer.ffn_gate_inp != nullptr`（存在路由器权重）。
 > 2026-08-17 修订：扩充为初学者详细版（路由数值例子等）。
+> 记法约定：ggml 张量维度用花括号 `ne = {d0, d1, ...}`（`ne[0]` 是连续维，见 `00a`）；中括号仅用于 C 下标/元素列表；引用的 ggml 源码注释保持原样不动。
 
 ## 为什么需要 MoE：稀疏激活 vs 稠密
 
@@ -29,7 +30,7 @@ MoE（Mixture of Experts，混合专家）把这件事拆开：
 ## 作用
 
 稀疏混合专家前馈：每个 token 只激活少量「专家」，大幅降低 FFN 计算量。
-MoE FFN 所有权重形状多一维 `[.., n_expert]`，即「每个专家一套 FFN 权重」。
+MoE FFN 所有权重形状多一维 `{.., n_expert}`，即「每个专家一套 FFN 权重」。
 
 ## 一个 token 走完 MoE 的全过程：手算例子
 
@@ -83,8 +84,8 @@ cur (归一化后的输入, [n_embd, n_tokens])
 
 ### ① 路由器打分（`llama-graph.cpp:1527`）
 
-`logits = build_lora_mm(gate_inp, cur)`，输出 `[n_expert, n_tokens]`，即每个 token 对每个专家的偏好分。
-`gate_inp` 是个 `[n_embd, n_expert]` 的小矩阵，跟普通线性层一样，只是输出维度 = 专家数。
+`logits = build_lora_mm(gate_inp, cur)`，输出 `{n_expert, n_tokens}`，即每个 token 对每个专家的偏好分。
+`gate_inp` 是个 `ne = {n_embd, n_expert}` 的小矩阵，跟普通线性层一样，只是输出维度 = 专家数。
 支持 `probs_in` 直接注入（跨层/预计算时复用），以及 `gate_inp_b` 给 logits 加偏置（`llama-graph.cpp:1533`）。
 
 ### ② 门控激活（`switch (gating_op)`，`llama-graph.cpp:1539-1554`）
@@ -101,15 +102,15 @@ cur (归一化后的输入, [n_embd, n_tokens])
 ### ③ 选取 top-k 专家（`llama-graph.cpp:1602`）
 
 `ggml_argsort_top_k(selection_probs, n_expert_used)` 选出每个 token 得分最高的 `n_expert_used` 个专家。
-返回 `[n_expert_used, n_tokens]` 的 I32 索引张量，每列就是某 token 选中的专家编号。
+返回 `{n_expert_used, n_tokens}` 的 I32 索引张量，每列就是某 token 选中的专家编号。
 
 ### ③' 专家分组路由（DeepSeek-V3 风格，`llama-graph.cpp:1578-1599`）
 
 当 `hparams.n_expert_groups > 1` 时，先按组粗筛再组内细选：
-1. `n_exp_per_group = n_expert / n_expert_groups`，把 `selection_probs` reshape 成 `[n_exp_per_group, n_expert_groups, n_tokens]`。
+1. `n_exp_per_group = n_expert / n_expert_groups`，把 `selection_probs` reshape 成 `{n_exp_per_group, n_expert_groups, n_tokens}`。
 2. 对每个组取组内 top-2（`ggml_argsort_top_k(..., 2)`），加起来当「组得分」。这一步是「组内最强专家的代表分」。
 3. 再对组得分取 top `n_group_used` 个组（`ggml_argsort_top_k`）。
-4. 把没选中的组用 `-INFINITY` 掩掉（`ggml_set_rows` + `ggml_fill(..., -INFINITY)`），reshape 回 `[n_expert, n_tokens]`，再交给第 ③ 步的 `argsort_top_k` 选最终 top-k。
+4. 把没选中的组用 `-INFINITY` 掩掉（`ggml_set_rows` + `ggml_fill(..., -INFINITY)`），reshape 回 `{n_expert, n_tokens}`，再交给第 ③ 步的 `argsort_top_k` 选最终 top-k。
 
 **小例子**：8 专家、2 组每组 4 个、选 top-2 组、组内 top-2 专家。一个 token 对 8 个专家的得分为
 `[0.5, 0.3, 0.1, 0.0 | 0.9, 0.8, 0.2, 0.1]`（竖线分两组）。
@@ -122,25 +123,25 @@ cur (归一化后的输入, [n_embd, n_tokens])
 
 ### ④ 专家权重（`llama-graph.cpp:1615-1644`）
 
-`ggml_get_rows(probs, selected_experts)` 取出选中专家的概率当权重，shape `[1, n_expert_used, n_tokens]`。
+`ggml_get_rows(probs, selected_experts)` 取出选中专家的概率当权重，shape `{1, n_expert_used, n_tokens}`。
 
 可选的后处理（按模型开关）：
 - `SOFTMAX_WEIGHT`（`llama-graph.cpp:1619-1624`）：把 top-k 权重在 `n_expert_used` 维上再做一次 softmax。
 - `norm_w`（`llama-graph.cpp:1626-1640`）：对权重按 token 归一（除以 sum，`clamp` 下限 `6.103515625e-5` 防 F16 下溢除零）。
 - `w_scale`（`llama-graph.cpp:1641-1644`）：整体缩放，例如 Qwen3-MoE 等模型在权重上乘一个 scale。
 
-`weight_before_ffn`（仅 LLaMA4，`llama-graph.cpp:1522, 1651-1656`）：把上面算出的权重在 FFN **之前**乘到输入 `cur` 上（`ggml_repeat_4d` 把 `[n_embd, 1, n_tokens]` 广播成 `[n_embd, n_expert_used, n_tokens]` 再 `mul`），而不是按常规在 FFN 之后乘到 `experts` 输出上。这样每个专家看到的是已经按权重缩放过的输入；好处是下游 `mul_mat_id` 一次乘就能把权重折进结果里，省一次 elementwise mul。
+`weight_before_ffn`（仅 LLaMA4，`llama-graph.cpp:1522, 1651-1656`）：把上面算出的权重在 FFN **之前**乘到输入 `cur` 上（`ggml_repeat_4d` 把 `{n_embd, 1, n_tokens}` 广播成 `{n_embd, n_expert_used, n_tokens}` 再 `mul`），而不是按常规在 FFN 之后乘到 `experts` 输出上。这样每个专家看到的是已经按权重缩放过的输入；好处是下游 `mul_mat_id` 一次乘就能把权重折进结果里，省一次 elementwise mul。
 
 ### ⑤ 专家前向 + ⑥ 加权合并（`llama-graph.cpp:1658-1829`）
 
 每个选中专家跑一版「up -> SiLU(gate) -> down」，再按权重加总。关键在于这步是用 `ggml_mul_mat_id` 一个图节点完成「每 token 过自己那 k 个专家」的批量矩阵乘，而不是写 k 个 `for` 循环。
 
-- 若 `gate_up_exps` 非空（`llama-graph.cpp:1661-1679`）：gate 和 up 权重合并存储，先做一次 `mul_mat_id` 得到 `[n_ff*2, n_expert_used, n_tokens]`，再用两个 `ggml_view_3d` 切成 gate 与 up 两半。这样可以省一次 `mul_mat_id` 调度。
-- 否则（`llama-graph.cpp:1680-1709`）：gate、up 各一次 `mul_mat_id`，输出都是 `[n_ff, n_expert_used, n_tokens]`。
+- 若 `gate_up_exps` 非空（`llama-graph.cpp:1661-1679`）：gate 和 up 权重合并存储，先做一次 `mul_mat_id` 得到 `{n_ff*2, n_expert_used, n_tokens}`，再用两个 `ggml_view_3d` 切成 gate 与 up 两半。这样可以省一次 `mul_mat_id` 调度。
+- 否则（`llama-graph.cpp:1680-1709`）：gate、up 各一次 `mul_mat_id`，输出都是 `{n_ff, n_expert_used, n_tokens}`。
 - 激活（`llama-graph.cpp:1713-1778`）：`LLM_FFN_SILU` 走 `ggml_swiglu_split`，`LLM_FFN_GELU` 走 `ggml_geglu_split`，等等；Step35 模型还会对 routed expert 做 per-layer clamp。
-- down（`llama-graph.cpp:1780`）：再一次 `mul_mat_id` 把 `[n_ff, n_expert_used, n_tokens]` 投影回 `[n_embd, n_expert_used, n_tokens]`。
+- down（`llama-graph.cpp:1780`）：再一次 `mul_mat_id` 把 `{n_ff, n_expert_used, n_tokens}` 投影回 `{n_embd, n_expert_used, n_tokens}`。
 - 加权（`llama-graph.cpp:1792-1795`）：非 LLaMA4 情况下 `experts = mul(experts, weights)`，把每个专家的输出按权重缩放。
-- 合并（`llama-graph.cpp:1799-1820`）：对 `n_expert_used` 维切 `n_expert_used` 个 `ggml_view_2d`，依次 `ggml_add` 累加成 `[n_embd, n_tokens]`。这里循环上限用 `hparams.n_expert_used` 而非入参 `n_expert_used`，是为了 warmup 时不至于生成过多 add 节点（注释里提到 PR #14753）。
+- 合并（`llama-graph.cpp:1799-1820`）：对 `n_expert_used` 维切 `n_expert_used` 个 `ggml_view_2d`，依次 `ggml_add` 累加成 `{n_embd, n_tokens}`。这里循环上限用 `hparams.n_expert_used` 而非入参 `n_expert_used`，是为了 warmup 时不至于生成过多 add 节点（注释里提到 PR #14753）。
 
 ## 关键算子深入：`ggml_argsort_top_k` 与 `ggml_mul_mat_id`
 
@@ -155,7 +156,7 @@ struct ggml_tensor * ggml_argsort_top_k(
         int                   k);
 ```
 
-语义：先对 `a` 沿 dim0 做降序 argsort（调用 `ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC)`，`ggml.c:5289-5303`），返回与 `a` 同形状的 I32 索引张量；再用 `ggml_view_4d` 取前 k 个索引，结果 shape 为 `[k, a->ne[1], a->ne[2], a->ne[3]]`，dtype `I32`。注意返回的是**索引**（专家编号），不是值。断言 `a->ne[0] >= k`。
+语义：先对 `a` 沿 dim0 做降序 argsort（调用 `ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC)`，`ggml.c:5289-5303`），返回与 `a` 同形状的 I32 索引张量；再用 `ggml_view_4d` 取前 k 个索引，结果 shape 为 `{k, a->ne[1], a->ne[2], a->ne[3]}`，dtype `I32`。注意返回的是**索引**（专家编号），不是值。断言 `a->ne[0] >= k`。
 
 简化伪代码：
 

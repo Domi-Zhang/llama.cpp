@@ -3,6 +3,7 @@
 > 日期：2026-08-13 | 核心文件：`src/llama-graph.cpp:2066` `build_attn_mha`
 > 前置：已读 `01-精读-LLaMA解码器构图`，知道每层 attention 的入参。
 > 2026-08-17 修订：扩充为初学者详细版（在线 softmax 手算例子等）。
+> 记法约定：**ggml 张量维度用花括号 `ne = {d0, d1, ...}`**（`ne[0]` 是连续维）；第 2 节手算推导里的 `[行, 列]` 是数学矩阵记法（NumPy 行主序），两种括号方向相反，见 `00a`。
 
 ## 作用
 
@@ -36,6 +37,38 @@ out_i  = Sum_j alpha_ij * V_j         // 用权重对 V 加权求和
 ```
 
 softmax 的定义是 `softmax(x)_i = exp(x_i) / Sum_j exp(x_j)`。整个注意力就是「打分 -> 归一化 -> 加权」三步。下面先看一个朴素实现的麻烦。
+
+### d 是什么：两个不同维度的收缩
+
+`d = n_embd_head` 常让人困惑它是"输入维"还是"输出维"。答案：**取决于看哪一层矩阵乘**。整个注意力里有两处矩阵乘，收缩的不是同一个维度：
+
+```
+X [L, n_embd]
+  -- ① QKV 投影: Qcur = X*W_q，收缩 n_embd（X 的长度） -->
+Qcur [L, n_embd]
+  -- ② 拆头: 每块宽 n_embd_head = n_embd / n_head -->
+单头 Q [L, n_embd_head]        <- 上文 [L, d]
+  -- ③ 注意力: Q*K^T，收缩 n_embd_head = d（头宽） -->
+score [L, L]
+```
+
+- ① 投影：`Qcur = X*W_q` 收缩 `n_embd`（X 的长度）。此刻 `d` 是投影的**输出维**。
+- ③ 注意力：`Q*K^T` 收缩 `n_embd_head`（单头宽度）。此刻 `d` 是点积里被消掉的**输入维**。
+- `n_embd_head = n_embd / n_head`，即"X 的长度 ÷ 注意力头数"。
+- 数字例子：`n_embd = 128, n_head = 8 -> n_embd_head = 16`。投影收缩 128；分头后单头 Q 是 `[L,16]`；`Q*K^T` 收缩 16 得 `[L,L]`。
+
+**为什么说 d 是被点积"消掉"的维度**：`s_ij = Sum_{k=0..d-1} Q[i,k]*K[j,k]`，对 k 求和后 d 从结果形状里消失。手算（L=2, d=3）：
+
+```
+Q = [[1,2,3],[4,5,6]]     K = [[10,20,30],[40,50,60]]
+s_00 = 1*10 + 2*20 + 3*30 = 140
+s_01 = 1*40 + 2*50 + 3*60 = 320
+s_10 = 4*10 + 5*20 + 6*30 = 320
+s_11 = 4*40 + 5*50 + 6*60 = 640
+s = [[140,320],[320,640]]      形状 [2,2]，d=3 没了
+```
+
+物理含义：`s_ij` 把 d 个特征各自"像不像"的分数相加，得到 query i 对 key j 的相似度。这也解释了 ggml 里 `n_embd_head` 必须放在 `ne[0]`（最内层、连续）的原因——`mul_mat` 强制沿 `ne[0]` 收缩，放最内层才高效。
 
 ## 软最大值的数值稳定性（动机）
 
@@ -156,31 +189,59 @@ batch 推理时，一个 batch 里可能同时有多个独立序列（A 和 B）
 
 `set_input_kq_mask` 还支持一个加速：同一个序列的多个 query token 共享大部分 mask（只有「靠近 batch 内其他 token 位置」的 cell 会变），用 `seq_srct`/`seq_idxs` 跳过重复计算（`:1556-1601`，注释引用 PR #18842）。这一段是性能优化，不影响 mask 的语义。
 
+## 从分数到输出：加权 V 与整层收尾
+
+上面的 3x3 例子算出了每行的 `alpha`（和为 1 的权重）。它只是"看多少"，还要 `out_i = Sum_j alpha_ij * V_j` 把权重变成真正的输出：
+
+- `out` 是对 V 的**凸组合**：权重非负且和为 1，所以输出永远落在各 V 向量围成的范围内。
+- 给 3x3 例子的 V 随便取 2 维值：`V_0=[10,0], V_1=[0,10], V_2=[1,1]`，逐行加权：
+
+```
+out_0 = 1.0000*V_0                                  = [10.00,  0.00]
+out_1 = 0.0759*V_0 + 0.9241*V_1 + 0*V_2             = [ 0.76,  9.24]
+out_2 = 0.0179*V_0 + 0.0066*V_1 + 0.9756*V_2        = [ 1.15,  1.04]
+```
+
+- token 0 只看自己（纯 V_0）；token 1 输出重心在 V_1 上但混了一点 V_0；token 2 约 97.6% 落在 V_2。这就是"根据上下文更新每个 token 表示"的本质：每个输出都是对历史 V 的加权平均，因果下主要吸收自己和更早的信息。
+
+**单头输出之后**（超出 `build_attn_mha` 的范围，属于解码器构图，见 01 笔记）：
+1. 合并头：所有头的 `out [L, d]` 拼回 `[L, n_embd]`（拼接，不是求和）。
+2. 输出投影：`attn_out = concat_heads * W_o`，收缩 `n_embd` 维。
+3. 残差连接：`x = x + attn_out`（或经 norm 后相加），注入残差流交给下一层。
+
 ## 两条路径
 
 以 `cparams.flash_attn` 开关分叉（`src/llama-graph.cpp:2089`：`use_flash_attn = cparams.flash_attn && kq_b == nullptr`），这是性能分水岭。
 
 ### 路径 A：Flash-Attention（`ggml_flash_attn_ext`）
 ```
-q/k/v 先 permute 成 [embd_head, n_head_kv, n_tokens, n_stream]
+q/k/v 先 permute 成 {embd_head, n_head_kv, n_tokens, n_stream}
   -> ggml_flash_attn_ext(q, k, v, kq_mask, kq_scale, alibi, soft_cap)
-  -> reshape 回 [n_embd_head*n_head, n_tokens]
+  -> reshape 回 {n_embd_head*n_head, n_tokens}
 ```
 - **融合**：Q·K^T、掩码、softmax、加权 V 在一个内核里完成，不落地中间大矩阵。
 - 要求：`kq_b == nullptr`（FATTN 不支持 KQ bias）；K/V 需 F16（`:2098-2104` 把 F32 cast 成 F16）。
-- 显存省：不物化 `[n_tokens, n_tokens]` 的注意力矩阵。
+- 显存省：不物化 `{n_tokens, n_tokens}` 的注意力矩阵。
 - 内核里实际跑的是「分块 + 在线 softmax」算法，下一节细讲。
 
 ### 路径 B：经典三算子（`ggml_mul_mat` 直算）
 ```
-kq  = ggml_mul_mat(k, q)                              // Q·K^T      [n_tokens, n_tokens]
+kq  = ggml_mul_mat(k, q)                              // Q·K^T      {n_tokens, n_tokens}
 kq  = ggml_soft_max_ext(kq, kq_mask, kq_scale, alibi) // 掩码+softmax
 kqv = ggml_mul_mat(v, kq)                             // (softmax@QK^T)·V
-cur = ggml_permute(kqv, ...)                          // 调回 [embd_head*n_head, n_tokens]
+cur = ggml_permute(kqv, ...)                          // 调回 {embd_head*n_head, n_tokens}
 ```
-- 中间会物化 `[n_tokens, n_tokens]` 的 `kq`，长上下文时是这个路径的显存瓶颈。
+- 中间会物化 `{n_tokens, n_tokens}` 的 `kq`，长上下文时是这个路径的显存瓶颈。
 - `kq` 默认强制 F32 精度：`ggml_mul_mat_set_prec(kq, GGML_PREC_F32)`（`:2137`，注释说 "this op tends to require high floating point range"）。
 - `ggml_soft_max_ext` 把 scale、mask、ALiBi 偏置一步到位（`:2166`），内部用 max-shift。
+
+### 附：`kq_b` 是什么、为什么现代 LLM 不用它
+
+- **是什么**：在 `Q·K^T` 之后、softmax 之前**加**到分数上的可学习偏置张量（`ggml_add(kq, kq_b)`，`:2161-2163`），与 `kq_mask`（0/-inf 掩码内核吸收）是两件事。
+- **来源**：当前代码里只有 T5 会构造 `kq_b`（[t5.cpp:159](file:///home/zhangnf/workspace/codes/dev/llama.cpp/src/models/t5.cpp#L159)），来自 `attn_rel_b` 这张相对位置嵌入表——按 token 对的相对距离查桶、加偏置。
+- **与 Flash 互斥**：只要 `kq_b != nullptr`，Flash-Attention 就被禁用（`:2089-2091`），强制走经典三算子。
+- **与 RoPE 的关系**：RoPE 改 Q/K 向量本身，`kq_b` 改算完之后的分数，作用点不同；但都建模"相对位置"，实际架构选型中**二选一**——同时引入会重复建模，且 `kq_b` 会锁死 Flash 路径。
+- **现代 LLM 为何不用**：LLaMA 等用 RoPE + Flash 的组合已能高效表达相对位置，再叠 `kq_b` 既冗余又损失性能，所以现代解码器 `kq_b` 恒为 `nullptr`。它主要属于 T5 那一代编码器的设计遗产。
 
 ## 在线 softmax：Flash 的核心（完整推导）
 
@@ -381,11 +442,11 @@ Grouped Query Attention（GQA）和 Multi-Query Attention（MQA）让 K/V 的头
 
 证据链：
 
-1. **Q/K/V 的形状**。`get_k`（`src/llama-kv-cache.cpp:1239`，调用 `:1251-1252`）返回的 K 视图形状是 `[n_embd_head, n_head_kv, n_kv, n_stream]`——头维度是 `n_head_kv`，不是 `n_head`。Q 则是 `[n_embd_head, n_head, n_tokens_q, n_stream]`。两者头维度不同。
+1. **Q/K/V 的形状**。`get_k`（`src/llama-kv-cache.cpp:1239`，调用 `:1251-1252`）返回的 K 视图形状是 `{n_embd_head, n_head_kv, n_kv, n_stream}`——头维度是 `n_head_kv`，不是 `n_head`。Q 则是 `{n_embd_head, n_head, n_tokens_q, n_stream}`。两者头维度不同。
 
 2. **`build_attn_mha` 里的 permute**（`:2081-2085`）把三者都按 `permute(0, 2, 1, 3)` 重排，得到：
-   - Q：`[n_embd_head, n_tokens_q, n_head, n_stream]`
-   - K：`[n_embd_head, n_kv, n_head_kv, n_stream]`
+   - Q：`{n_embd_head, n_tokens_q, n_head, n_stream}`
+   - K：`{n_embd_head, n_kv, n_head_kv, n_stream}`
    - V：同 K。
 
 3. **`ggml_can_mul_mat` 的契约**（`ggml/src/ggml.c:3231-3237`）：
@@ -418,7 +479,7 @@ Grouped Query Attention（GQA）和 Multi-Query Attention（MQA）让 K/V 的头
 
 ## 关键实现细节
 
-1. **permute 布局**：`ggml_permute(ctx, x, 0, 2, 1, 3)` 把 `[embd_head, n_head, n_tokens]` 重排，让 matmul 沿正确维度做，实际是零拷贝的 view 技巧（不改元素值，只改 stride 解释）。
+1. **permute 布局**：`ggml_permute(ctx, x, 0, 2, 1, 3)` 把 `{embd_head, n_head, n_tokens}` 重排，让 matmul 沿正确维度做，实际是零拷贝的 view 技巧（不改元素值，只改 stride 解释）。
 2. **n_stream 分流**：`n_stream = k->ne[3]`（`:2079`），KV cache 可按 sequence 分多条 stream，`ggml_view_4d`（`:2081`）把 q 切成 `n_stream` 份并行。
 3. **softmax 的扩展参数**：除 `kq_scale` 外还支持 ALiBi 偏置（`hparams.f_max_alibi_bias`）和 logit soft-capping（tanh 缩放到 `attn_soft_cap`）。
 4. **Grok 特例**（`:2139-2150`）：`30*tanh(kq/30)` 的注意力缩放，其他架构走统一 softmax。

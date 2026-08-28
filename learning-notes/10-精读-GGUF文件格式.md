@@ -62,7 +62,7 @@ uint64  offset         本张量数据在数据区的偏移（相对数据区起
 
 ## 为什么 shape 倒序存
 
-GGML 张量用 `ne[0]` 作为**最快变化维度**（column-major / Fortran order，详见 `00a`）。而 PyTorch / numpy 默认 row-major，最后一维最快。所以一个 numpy shape `(2, 3)` 的张量，写到 GGUF 时要把 shape 倒过来存成 `[3, 2]`，字节流本身不变——numpy 的 row-major 字节序正好对应 GGML 的 column-major 字节序（`gguf_writer.py:268`：`ti.shape[n_dims - 1 - j]`）。读取端再 `tuple(reversed(dims))` 还原（`gguf_reader.py:330`）。
+GGML 张量用 `ne[0]` 作为**最快变化维度**（即最内层连续维，见 `00a`）。而 PyTorch / numpy 默认 row-major，最后一维最快。所以一个 numpy shape `(2, 3)` 的张量，写到 GGUF 时要把 shape 倒过来存成 `{3, 2}`（ggml `ne[]` 顺序），字节流本身不变——numpy 的 row-major 字节序正好对应 ggml 把连续维编号为 0 的布局（`gguf_writer.py:268`：`ti.shape[n_dims - 1 - j]`）。读取端再 `tuple(reversed(dims))` 还原（`gguf_reader.py:330`）。
 
 ## 为什么 offset 相对数据区而非文件头
 
@@ -136,7 +136,7 @@ key `"llama.context_length"` 共 20 个 ASCII 字符；vtype=4（UINT32）；val
 小计：8 + 20 + 4 + 4 = 36 B。
 
 ### 段 3: Tensor 信息区（60 B，偏移 56–115）
-name `"blk.0.attn_q.weight"` 20 字符；n_dims=2；shape 倒序存为 `[3, 2]`（因 numpy shape (2,3) 倒过来）；type=0（F32）；offset=0（数据区里第一个）。
+name `"blk.0.attn_q.weight"` 20 字符；n_dims=2；shape 倒序存为 `{3, 2}`（因 numpy shape (2,3) 倒过来）；type=0（F32）；offset=0（数据区里第一个）。
 ```
 偏移  字节                         含义
 0x38  14 00 00 00 00 00 00 00      name_len = 20

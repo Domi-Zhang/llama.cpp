@@ -34,6 +34,7 @@
 /.vscode/
 /nppBackup
 /.claude/
+/.starFactory/
 
 # Coverage
 
