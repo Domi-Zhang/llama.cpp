@@ -1,0 +1,110 @@
+learning-notes/09-精读-CUDA后端内核.md
+  s_a3ba065520bcd2::t_d29f27fffd4774 24
+  s_a3ba065520bcd2::t_d11c045d3a8061 31,33,35,41,58,60,63,69
+  s_a3ba065520bcd2::t_6f8f254c5300e8 125-152
+  s_a3ba065520bcd2::t_1da78bb1ad3b2b 109,116-117
+  s_a3ba065520bcd2::t_d2514f343438a5 42,44-57,59,62
+  s_a3ba065520bcd2::t_8e506afe366b0c 39
+  s_a3ba065520bcd2::t_194b195addeb39 30,32,34,36-38,40,43,61,64-68
+  s_a3ba065520bcd2::t_15ff817d633d77 70-99
+learning-notes/08-精读-模型转换链.md
+  s_abe27ac401c6be::t_2b7b3d7138b4f6 32
+  s_abe27ac401c6be::t_d0df7eaf7db398 240-242,244,252
+  s_abe27ac401c6be::t_edff9034a22a67 253
+  s_abe27ac401c6be::t_1e5ca7c618201e 5,104-126,290-311,328-350,380-409
+learning-notes/11-精读-词表与Tokenizer.md
+  s_29cade8c29a060::t_2c1f8fdc5647d0 46
+  s_29cade8c29a060::t_6fdabc57956318 35-37
+  s_29cade8c29a060::t_c98c9a11098ac4 97
+  s_29cade8c29a060::t_190035f471c47e 99-128,130
+  s_29cade8c29a060::t_16ca7f6bea9315 98
+src/llama-grammar.cpp
+  s_f3f5f0344f64cc::t_5baf38d69600f0 637-641,643,645-646,648-651,658
+  s_f3f5f0344f64cc::t_4345337d63b03c 592-594
+  s_2c0d2557c11abc::t_3ce4dbc5813a8f 126-128
+  s_f3f5f0344f64cc::t_c4152e1af4b59d 595-610
+  s_f3f5f0344f64cc::t_1f69de31dbed02 572-575
+  s_2c0d2557c11abc::t_1a9dbffb95647c 723-726
+  s_f3f5f0344f64cc::t_0a10044ba1d7c7 612-618
+  s_f3f5f0344f64cc::t_cc5227b2920129 524-527
+  s_2c0d2557c11abc::t_9064efabfd2e94 125,134
+  s_f3f5f0344f64cc::t_fa5b4a71beeae9 420-422,426-427
+learning-notes/14-精读-grammar与PEG解析.md
+  s_f3f5f0344f64cc::t_e2a84e899c5c41 114-124,127-128,150-172,181-228
+  s_f3f5f0344f64cc::t_379004a1ad9bb0 607-632
+  s_e14ee4285224c4::t_99a77227665727 806
+  s_e14ee4285224c4::t_b1d5ed80b2ea26 939
+  s_f3f5f0344f64cc::t_f1384b6a0e8be5 125-126,129-149
+  s_f3f5f0344f64cc::t_d48f0bbbfd73fe 230-275,345-370,372
+  s_e14ee4285224c4::t_3a1df950c1d982 904
+  s_e14ee4285224c4::t_33b7b37430c7c6 923
+  s_e14ee4285224c4::t_a7f97cac4e8c30 879,883
+  s_e14ee4285224c4::t_48925bf8e73e90 107-108
+  s_f3f5f0344f64cc::t_fbbe2a00815cf2 276-344
+  s_f3f5f0344f64cc::t_058c111af89130 575
+  s_e14ee4285224c4::t_a22d3841afb333 993
+  s_e14ee4285224c4::t_baabc47f8902c0 1000,1002
+  s_e14ee4285224c4::t_1bf9cea6b37afb 787-789,792,794
+  s_2c0d2557c11abc::t_40dcd885a87540 180,229,371,373-574,633-685
+  s_e14ee4285224c4::t_e081051ba0c2a5 963,968,973,978
+  s_e14ee4285224c4::t_143953f9a16a7e 689,691,695,697-699,711-778,780-782,784,793,795-805,807-870,872-874,876,878,880-881,884-885,889-903,905-922,924-928,930-934,936,938,940-962,964-967,969-972,974-977,979-985,989-991,995-999
+  s_f3f5f0344f64cc::t_b95082faa1288d 576-606
+  s_e14ee4285224c4::t_c33e964fb3619b 882
+  s_e14ee4285224c4::t_f15eb40303341d 992
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "06bbc0354fde95471b8944bda3ffd8a0b970840a",
+  "prompts": {},
+  "sessions": {
+    "s_29cade8c29a060": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cd6f7023-7b0e-478c-bfea-5aadd09bd6d6",
+        "model": "glm-5.2"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    },
+    "s_2c0d2557c11abc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d6a07c69-f484-4ad6-b422-dd35a5bf6df4",
+        "model": "glm-5.2"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    },
+    "s_a3ba065520bcd2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c5dc79c7-9150-45fc-9b7f-d7aa4339c2e9",
+        "model": "glm-5.2"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    },
+    "s_abe27ac401c6be": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c6135032-a640-4086-bf82-730e3a5db3cc",
+        "model": "glm-5.2"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    },
+    "s_e14ee4285224c4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "746a7b6d-87d0-4193-85aa-797a4a94eb53",
+        "model": "glm-5.2"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    },
+    "s_f3f5f0344f64cc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2d214f18-1385-4952-b9f6-baa3aa33cfbe",
+        "model": "xing4.1-flash-preview"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    }
+  }
+}
