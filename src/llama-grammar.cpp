@@ -122,11 +122,16 @@ static std::pair<uint32_t, const char *> parse_hex(const char * src, int size) {
     return std::make_pair(value, pos);
 }
 
+// skip whitespace and `#`-comments; newline is only consumed when newline_ok,
+// since elsewhere a newline terminates a rule rather than acting as whitespace.
+// src is not modified; returns the position of the next meaningful char,
+// i.e. the end of any leading whitespace/comments (== src if none present)
 static const char * parse_space(const char * src, bool newline_ok) {
     const char * pos = src;
     while (*pos == ' ' || *pos == '\t' || *pos == '#' ||
             (newline_ok && (*pos == '\r' || *pos == '\n'))) {
         if (*pos == '#') {
+            // line comment: consume up to (but not including) the line break
             while (*pos && *pos != '\r' && *pos != '\n') {
                 pos++;
             }
@@ -412,9 +417,14 @@ size_t llama_grammar_trigger_pattern::find(const std::string & input) const {
 // implementation
 //
 
+// look up (or create) the numeric ID for rule name [src, src+len).
+// emplace does not overwrite: a new name gets the next ID, an existing name
+// keeps its old ID, so both rule definitions and rule refs go through here.
 uint32_t llama_grammar_parser::get_symbol_id(const char * src, size_t len) {
     uint32_t next_id = static_cast<uint32_t>(symbol_ids.size());
     auto result = symbol_ids.emplace(std::string(src, len), next_id);
+    // result.first points to the (possibly pre-existing) entry;
+    // ->second is its ID, identical in both the insert and no-insert cases
     return result.first->second;
 }
 
@@ -511,6 +521,10 @@ const char * llama_grammar_parser::parse_sequence(
         for (uint64_t i = 0; i < n_opt; i++) {
             rec_rule.resize(prev_rule.size());
             uint32_t rec_rule_id = generate_symbol_id( rule_name);
+            // unbounded (*, +, {m,}): the single helper must reference itself,
+            // giving "S' ::= S S' |". bounded {m,n}: the first helper (i == 0)
+            // is the innermost optional "S' ::= S |", and each later one
+            // references the previous helper, giving "S'(k) ::= S S'(k-1) |"
             if (i > 0 || no_max) {
                 rec_rule.push_back({LLAMA_GRETYPE_RULE_REF, no_max ? rec_rule_id : last_rec_rule_id});
             }
@@ -555,6 +569,10 @@ const char * llama_grammar_parser::parse_sequence(
                 }
                 auto char_pair = parse_char(pos);
                      pos       = char_pair.second;
+                // last_sym_start is rule.size() before this class, so the check
+                // only tells whether an element was already emitted: the head
+                // carries the polarity (CHAR/CHAR_NOT), the rest are CHAR_ALT
+                // so that llama_grammar_match_char keeps them in the same class
                 enum llama_gretype type = last_sym_start < rule.size()
                     ? LLAMA_GRETYPE_CHAR_ALT
                     : start_type;
@@ -571,7 +589,33 @@ const char * llama_grammar_parser::parse_sequence(
             }
             pos = parse_space(pos + 1, is_nested);
         } else if (*pos == '<' || *pos == '!') { // token
+            // matches a vocab token by id instead of by chars: "<[id]>" takes the
+            // id directly, "<text>" is tokenized (must yield exactly 1 token) and
+            // "!" negates; the id refers to tokenizer.ggml.tokens of this model
+            //
+            // ids are model-specific: an id is just the index into the vocab
+            // array stored in the GGUF (tokenizer.ggml.tokens), and the rest of
+            // the vocab info (scores, token_type, special tokens) sits in the
+            // sibling tokenizer.ggml.* keys. a grammar written with "<[id]>"
+            // therefore works only for that exact model - prefer "<text>".
+            //
+            // how to look up ids:
+            //   llama-tokenize -m model.gguf -p "<|im_end|>" --ids  - ids only
+            //   llama-tokenize -m model.gguf -p "text"  - prints "id -> piece"
+            //   python gguf-py/gguf/scripts/gguf_dump.py model.gguf - full vocab
+            //   POST /tokenize and /detokenize on llama-server  - id <-> text
+            //
+            // note: "<text>" only works if the model lists that string as a
+            // single token (e.g. a CONTROL/special token); otherwise tokenize()
+            // splits it and parse_token() throws "invalid token"
             auto type = LLAMA_GRETYPE_TOKEN;
+            // '!' is a prefix modifier of the token rule, not part of the token
+            // text: "!<[1000]>" / "!<text>" match any token except the given one.
+            // it plays the role that '^' plays inside a char class, but lives
+            // outside the brackets and selects TOKEN_NOT instead of CHAR_NOT;
+            // the evaluator applies it in llama_grammar_match_token (id !=).
+            // after skipping '!', parse_token() requires the next char to be '<',
+            // so a bare '!' fails there with "expecting '<'" (no check needed here)
             if (*pos == '!') { // token inverse
                 type = LLAMA_GRETYPE_TOKEN_NOT;
                 pos++;
@@ -590,19 +634,28 @@ const char * llama_grammar_parser::parse_sequence(
             n_prev_rules = 1;
             rule.push_back({LLAMA_GRETYPE_RULE_REF, ref_rule_id});
         } else if (*pos == '(') { // grouping
-            // parse nested alternates into synthesized rule
-            pos = parse_space(pos + 1, true);
+            // a group is compiled into its own synthesized rule and only a
+            // RULE_REF to it is left in the enclosing sequence. this keeps '|'
+            // scoped to the group and lets a following quantifier repeat a
+            // single ref instead of inlining (and exploding) the body
+            pos = parse_space(pos + 1, true); // newline is plain space inside ()
             uint32_t n_rules_before = symbol_ids.size();
+            // allocate a fresh id, registered under a unique name "<rule>_<id>"
             uint32_t sub_rule_id = generate_symbol_id(rule_name);
+            // parse the body into sub_rule_id: '|' becomes ALT, END is appended;
+            // returns at ')' because parse_sequence stops at unrecognized chars
             pos = parse_alternates(pos, rule_name, sub_rule_id, true);
+            // estimate the number of symbols the body created (own rule, nested
+            // groups, quantifier rules, forward refs). it is an upper bound and
+            // is only used by handle_repetitions for the MAX_REPETITION_THRESHOLD
+            // check, since repeating a group scales the rule table indirectly
             n_prev_rules = std::max(1u, (uint32_t)symbol_ids.size() - n_rules_before);
             last_sym_start = rule.size();
-            // output reference to synthesized rule
             rule.push_back({LLAMA_GRETYPE_RULE_REF, sub_rule_id});
             if (*pos != ')') {
                 throw std::runtime_error(std::string("expecting ')' at ") + pos);
             }
-            pos = parse_space(pos + 1, is_nested);
+            pos = parse_space(pos + 1, is_nested); // back to enclosing context
         } else if (*pos == '.') { // any char
             last_sym_start = rule.size();
             n_prev_rules = 1;
@@ -667,6 +720,10 @@ const char * llama_grammar_parser::parse_rule(const char * src) {
     uint32_t     rule_id  = get_symbol_id(src, name_len);
     const std::string name(src, name_len);
 
+    // safe to read pos[0..2] without an explicit length check: src is a
+    // null-terminated C string, so pos[0] always reads at least '\0', and
+    // && short-circuits so pos[1]/pos[2] are only touched when the earlier
+    // chars are ':' (meaning pos is not yet at the terminator)
     if (!(pos[0] == ':' && pos[1] == ':' && pos[2] == '=')) {
         throw std::runtime_error(std::string("expecting ::= at ") + pos);
     }

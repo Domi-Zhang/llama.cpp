@@ -21,11 +21,81 @@ CUDA 把计算组织成三级：
 ### 2. kernel 启动与显存/内存分离
 
 CPU 端的变量默认在主机内存，GPU 端的变量在显存。两者物理分离：
-- CPU 不能直接读 GPU 显存，反之亦然。
+- CPU 与 GPU 显存分离，**没有统一可解引用的地址空间**：device 指针在 CPU 上解引用无效（离散 GPU 上）。所以数据只能靠显式拷贝，不能共享指针（硬件细节见本节末的 MMIO/DMA 补充）。
 - 数据需要 `cudaMemcpy(dst, src, size, cudaMemcpyHostToDevice)` 拷过去；算完再 `DeviceToHost` 拷回来。
 - kernel 启动 `<<<...>>>` 是异步的：CPU 调用立即返回，GPU 在自己的 stream 上排队执行。要等结果就 `cudaStreamSynchronize`。
 
 这就是为什么 `ggml-cuda.cu` 里到处是 `dev[id].src0_dd`、`src1_ddf` 这种 `_dd`（device data）后缀变量——它们是主机张量对应的显存拷贝。
+
+#### 变量命名：`_dd` / `_ddf` / `_ddq`
+
+这不是严格的缩写语法，而是围绕一个基名 `_dd` 的**约定**：`_dd` = device data，即该张量在显存里的数据副本。它本身不承诺数据类型——类型跟随张量（`src0` 可能是量化类型，用 `char *` 承载；`dst` 恒为 f32，就是 `float *`）。
+
+当同一个张量需要**多份类型不同的显存副本**时，往 `_dd` 后面补一个字母区分（声明见 :1871-1879）：
+
+| 后缀 | 含义 | 实际声明 |
+|---|---|---|
+| `_dd` | 显存数据副本，类型随张量 | `char * src0_dd` / `float * dst_dd` |
+| `_ddf` | 该张量的 **f**loat 类型指针 | `float * src1_ddf; // float` |
+| `_ddq` | 该副本的 **q**8_1 量化版本 | `char *  src1_ddq; // q8_1` |
+
+所以 `src0` 和 `dst` 各一份 `_dd`，只有 `src1` 有两份 `src1_ddf` / `src1_ddq`。但这两份并不对称：
+
+- `src1_ddf` 是 src1 的 **float 类型指针**。mul_mat 主路径里 src1 本就是 f32（:2638 有 `GGML_ASSERT(src1->type == GGML_TYPE_F32)`），所以它在显存上且连续时，只是 `(float *) src1->data` 的别名，**并不发生转换**（:1950-1954）：
+
+```cpp
+if (src1_on_device && src1_is_contiguous) {
+    dev[id].src1_ddf = (float *) src1->data;   // 直接别名，没有转换
+} else {
+    dev[id].src1_ddf = dev[id].src1_ddf_alloc.alloc(ctx.pool(id), ggml_nelements(src1));  // 不在显存才拷一份
+}
+```
+
+- `src1_ddq` 才是真正新造的一份：由 `quantize_src1` 把 `src1_ddf` 量化成 q8_1，专供 mmq（:1956-1969）。
+
+那"转成 float"到底发生在谁身上？是 **src0**。非 f32 的 src0 在 cuBLAS 回退路径里会被临时转成 f32（:1767），这才是 `src0_ddf_i` 的由来：
+
+```cpp
+const float * src0_ddf_i = src0->type == GGML_TYPE_F32 ? (const float *) src0_dd_i : src0_ddq_as_f32.get();
+```
+
+注意它是**局部临时变量**（:1751/:1757 的 `src0_ddq_as_f32` pool 分配），不是结构体里的 `_ddf` 字段，别和 src1 的 `src1_ddf` 混为一谈。
+
+另外，指针名末尾的 `_i` 与类型无关，表示**本次循环迭代的偏移起点**：
+
+```cpp
+float * src1_ddf_i = dev[id].src1_ddf + (i0*ne11 + src1_col_0) * ne10;  // :2023
+```
+
+#### 补：显存到底能不能被 CPU 直接访问？MMIO vs DMA
+
+上面第一条只是**心智模型**，不是硬件铁律。PCIe 设备的 BAR（Base Address Register）会把自己的显存窗口映射进 CPU 地址空间（MMIO），CPU 用普通 load/store 就能读写，经 PCIe 事务完成。所以严格说 CPU 是能碰显存的。
+
+但那些"映射"类 API 要小心理解：`vkMapMemory`、`glMapBuffer`、`mmap` framebuffer、`dma-buf` 看着都是"CPU 直接读写显存"，实际在离散 GPU 上 map 到的多是 host-visible 内存（往往就是系统内存）；真正 map 到 VRAM 只有两种情形：iGPU（显存就是内存条）或开了 Resizable BAR（Large BAR）的卡把整块 VRAM 暴露出来。
+
+即便能 map，工程上也不拿它搬数据，因为 MMIO 访问有三个限制：
+- **窗口有限**：传统显存 BAR 只有一个窗口（历史上 256MB），不是整块 VRAM。
+- **速度慢**：走 PCIe，延迟几百 ns，有效带宽常只有 1~3 GB/s，比本地 VRAM 的 TB/s 差两个数量级。
+- **一致性**：MMIO 通常是 UC 内存，CPU 不按普通方式缓存；GPU 侧 cache 还要显式 flush/invalidate。
+
+所以数据一律走 `cudaMemcpy`，而它底层通常是 DMA：
+- **Copy Engine**：GPU 上的专用 DMA 硬件，CPU 只写描述符 + 敲 doorbell，之后 CE 作为 bus master 自己搬。大块、异步拷贝走这条。
+- **SM kernel**：某些需要转换或 CE 不可用的场景，由 SM 上跑的 kernel 搬。
+- **iGPU / 统一内存**：显存即内存，拷贝常是同一块内存里的 memcpy，根本不过 PCIe。
+
+关键区别在于：MMIO 和 DMA **都过 PCIe，延迟一样高**（单笔往返都是几百 ns 量级）。差别是"谁驱动总线、能同时飞多少笔事务"：
+
+| | CPU 走 BAR (MMIO) | DMA (Copy Engine) |
+|---|---|---|
+| 发起者 | CPU 每条 load/store 一笔 | CE 一个描述符带起整批 |
+| 事务粒度 | 一次一个，CPU 对 UC 内存的未完成请求数有限 | 背靠背 burst，大量 outstanding 流水线 |
+| 瓶颈 | **延迟** | **带宽** |
+| 有效带宽 | 1~3 GB/s | 逼近链路极限（PCIe4 x16 实测 10~25 GB/s） |
+| CPU 占用 | 全程占用 | 空闲，可与计算重叠 |
+
+也就是说，**DMA 不降低延迟，它是靠流水线把延迟掩盖掉、换吞吐**。而且传输越小，DMA 的固定开销（描述符 + doorbell + 完成通知）占比越高，搬几 KB 时反而可能不如几条 MMIO 直接读。此外满速 DMA 需要 pinned（page-locked）主机内存，否则驱动要经 bounce buffer 中转，变成两次拷贝。
+
+回到 ggml 的语境：文档说"数据需要 `cudaMemcpy` 拷过去"，重点正是**显式搬运 + 可异步重叠**，而不是让 CPU 一条条去戳显存。
 
 ### 3. 合并访存（coalesced）为什么重要
 
@@ -36,15 +106,15 @@ GPU 显存带宽虽大，但要求"同一 warp 内 32 个线程访问的地址�
 理解上面三点后，看一个最朴素的 matmul：`C[M,N] = A[M,K] x B[K,N]`：
 
 ```cuda
-// 每个 thread 算 C 的一个元素
+// 多个线程并行，每个线程算 C 的一个元素：取 A 的一行点乘 B 的一列
 __global__ void naive_matmul(const float* A, const float* B, float* C, int M, int N, int K) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;  // C 的行
     int col = blockIdx.x * blockDim.x + threadIdx.x;  // C 的列
     if (row >= M || col >= N) return;
 
     float acc = 0.0f;
-    for (int k = 0; k < K; ++k) {
-        acc += A[row * K + k] * B[k * N + col];  // A 是合并的，B 不是
+    for (int k = 0; k < K; ++k) {                    // 行向量与列向量的点积
+        acc += A[row * K + k] * B[k * N + col];      // A 是合并的，B 不是
     }
     C[row * N + col] = acc;
 }
@@ -52,7 +122,34 @@ __global__ void naive_matmul(const float* A, const float* B, float* C, int M, in
 
 启动：`naive_matmul<<<dim3((N+15)/16, (M+15)/16), dim3(16,16)>>>(...)`。
 
-问题：每个线程都把 B 的一整列重新读一遍。1000 个输出元素就读 1000 遍同一列 B。真实 GPU 代码要做**分块（tiling）**：把 A、B 的一块先 `load` 到共享内存，block 内所有线程复用，再算部分和累加。mmq/mmf 的核心就是这个分块逻辑的极致优化版。
+用 2x2 小矩阵手算一遍。设：
+
+```
+A = [1 2]    B = [5 7]    C = A x B (2x2)
+    [3 4]        [6 8]
+M=2, N=2, K=2
+```
+
+`(2+15)/16 = 1`，所以 grid 是 `dim3(1,1)`，1 个 block、256 个线程，但只有 4 个线程有活干（其余 `if (row >= M || col >= N) return` 立即退出）：
+
+| 线程 | row | col | 算的元素 |
+|------|-----|-----|---------|
+| t0 | 0 | 0 | C[0][0] |
+| t1 | 0 | 1 | C[0][1] |
+| t2 | 1 | 0 | C[1][0] |
+| t3 | 1 | 1 | C[1][1] |
+
+以 t0 算 C[0][0] 为例，k 循环两轮：
+
+```
+k=0: acc += A[0*2+0] * B[0*2+0] = A[0]*B[0] = 1*5 = 5
+k=1: acc += A[0*2+1] * B[1*2+0] = A[1]*B[2] = 2*6 = 12
+acc = 17 -> C[0] = 17
+```
+
+4 个线程并行各跑一遍 k 循环，同时算出 4 个结果，互不通信。
+
+问题：每个线程都把 B 的一整列重新读一遍。上面 t0 和 t2 都需要 `B[*][0]`（即 B[0]、B[2]），各自从显存读了一遍。放大到 `M=K=N=4096`：B 的每一列 4096 个元素被 4096 个输出元素各读一遍，共 16M 次读取，而 B 总共才 16M 个元素--每个元素被重复读了 4096 次。显存带宽全浪费在重复读上。真实 GPU 代码要做**分块（tiling）**：把 B 的一块先 `load` 到共享内存，block 内所有线程复用，再算部分和累加。mmq/mmf 的核心就是这个分块逻辑的极致优化版。
 
 ## 推理的两类 matmul 形态：prefill vs decode
 

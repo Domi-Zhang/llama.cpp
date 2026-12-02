@@ -32,7 +32,9 @@ BPE = Byte-Pair Encoding，原本是一种压缩算法。训练流程：
 
 例：语料里 `"low"` 出现 5 次、`"lower"` 出现 2 次、`"newest"` 出现 6 次... 第一次合并最高频的 pair `e, s -> es`，下次再找最高频... 最终词表既有单字符 `l, o, w, e, r`，也有合并出来的 `lo, low, er, lower, es, est, newest` 等等。
 
-训练结果保存为两张表：**词表**（vocab，token 字符串 -> id）和**合并规则表**（merges，pair -> rank）。GGUF 把这两张表都存进 metadata。
+**为什么做了 merge 还要保留单字符？** 因为训练语料是有限的，不可能覆盖所有可能的输入。推理时遇到训练时没见过的文本，merge 规则会"卡住"——某对相邻字符在 merges 表里没有记录，就无法继续合并，只能保持拆散的状态。比如词表里有 `low` 和 `er` 的 merge 规则，但 `"lowing"` 里的 `i, n, g` 如果训练时没出现过足够的频次来产生 merge，就会留在词表里作为单独的 token 输出 `[id("low"), id("i"), id("n"), id("g")]`。单字符就是**最底层的兜底**：无论什么文本，至少能拆成单字符序列，不会产生 `<UNK>`。
+
+训练结果保存为两张表：**词表**（vocab，token 字符串 -> id）和**合并规则表**（merges，pair -> rank）。词表里包含所有最终 token（从单字符到最长合并子词），merges 只记录合并规则。GGUF 把这两张表都存进 metadata。
 
 ### 2.2 推理编码过程
 
@@ -41,7 +43,7 @@ BPE = Byte-Pair Encoding，原本是一种压缩算法。训练流程：
 1. 把片段按 UTF-8 字符拆成初始符号链表：`['l', 'o', 'w', 'e', 'r']`。
 2. 找出当前所有相邻 pair 里 **rank 最小**（即合并优先级最高）的那个，合并成一个新符号。
 3. 重复 2 直到没有可合并的 pair 为止。
-4. 把最终符号链表里的每个符号去词表查 id。查不到的（理论上是 byte-level BPE 的字节 token），按单字节编码成 `<0xXX>` 形式的 byte token。
+4. 把最终符号链表里的每个符号去词表查 id。经过训练阶段的 merge，词表通常已经覆盖了大量单字符和子词，大多数符号都能查到。但如果某个字符训练时根本没出现过（生僻字、emoji 等），它对应的单字符也不在词表里，查不到 id 怎么办？这就要靠 byte fallback —— 把这个字符的 UTF-8 字节逐个映射成 byte token（形如 `<0xXX>`），保证任何输入都能编码。详见 2.4 节。
 
 llama.cpp 的 BPE session 实现见 `llm_tokenizer_bpe_session::tokenize`（`src/llama-vocab.cpp:597`）。它用一个**优先队列**（`llm_bigram_bpe::queue`，:271）维护所有可合并的 pair，按 `rank` 升序弹出，每次合并后只更新受影响的左右两个新 pair（:665-666），不需要每次重扫整条链。
 
@@ -92,9 +94,40 @@ llama.cpp 的 BPE session 实现见 `llm_tokenizer_bpe_session::tokenize`（`src
 无相邻 pair 可合 -> 结束
 ```
 
-最终序列 `['lower']`，去词表查得 `lower` 的 id，输出 `[id("lower")]`。如果输入是 `"lowering"`（`ing` 不在词表），前面步骤相同，最后会剩 `['lower', 'i', 'n', 'g']`，再各自查表（`i/n/g` 都按单字符或 byte token 编码）。
+最终序列 `['lower']`，去词表查得 `lower` 的 id，输出 `[id("lower")]`。如果输入是 `"lowering"`（`ing` 不在词表），前面步骤相同，最后会剩 `['lower', 'i', 'n', 'g']`，再各自查表 —— `i/n/g` 都是词表里的单字符 token，直接查到 id。如果遇到连单字符都不在词表里的情况（生僻字、emoji），就进一步 fallback 到字节层面，见 2.4 节。
 
-### 2.4 `ignore_merges` 是什么
+### 2.4 byte-level BPE 与 byte fallback
+
+上面反复提到"单字节编码"和"byte token"，这里统一讲清楚。这其实是两个相关但不同的概念：
+
+**(1) byte-level BPE（GPT-2/LLaMA3 的做法）**
+
+经典 BPE 在 Unicode 字符层面做 merge：先把文本拆成 Unicode 字符（如 `'中'`、`'a'`），再统计字符对的频次做合并。问题在于 Unicode 有超过 10 万个码点，训练时很多字符根本没出现过，导致初始字符表就不完整，有未知字符就成了 `<UNK>`。
+
+GPT-2 的解法是**把视角从 Unicode 字符下沉到字节**：先把文本编码成 UTF-8 字节序列（每个字节是 0-255 的值），再用 256 个字节作为 BPE 的初始"字母表"。这样无论什么 Unicode 字符，拆成 UTF-8 后都一定在 256 个字节范围内，永远不会出现未知字符。BPE 的 merge 仍然照常进行，只不过合并的初始单元从"字符"变成了"字节"。
+
+GPT-2 为了避免某些字节是不可打印的控制字符（如 `\x00`），还做了一层映射：把 256 个字节映射成 256 个可打印的 Unicode 字符（如字节 `0x00` 映射到字符 `'Ā'`）。这层映射叫 `unicode_byte_to_utf8` / `utf8_to_unicode_byte`（见 `src/llama-vocab.cpp:3835`）。所以 GPT-2/LLaMA3 的词表里，前 256 个 token 就是这些"字节字符"。
+
+**(2) byte fallback（SentencePiece 的做法）**
+
+SentencePiece（SPM/UGM）不改变 BPE 的初始字母表（仍然是 Unicode 字符），而是在词表里额外加 256 个 `<0xXX>` 形式的 byte token。编码时如果某个字符在词表里查不到（比如训练时没见过的生僻汉字），就走 fallback：把这个字符的每个 UTF-8 字节映射成对应的 `<0xXX>` token。
+
+llama.cpp 里 `llama_vocab::byte_to_token`（`:3818`）统一了这个接口：
+- 对 SPM/UGM：直接返回 `<0xXX>` 形式的 token（:3824）。
+- 对 BPE/WPM：走 GPT-2 风格，用 `unicode_byte_to_utf8(ch)` 把字节映射成对应的可打印字符 token（:3835）。
+
+**(3) 两者对比**
+
+|  | byte-level BPE (GPT-2/LLaMA3) | byte fallback (SentencePiece) |
+|---|---|---|
+| 初始字母表 | 256 个字节 | Unicode 字符 |
+| byte token 形式 | GPT-2 字节字符（可打印） | `<0xXX>` |
+| 何时用字节 | 从一开始就在字节层面做 merge | 只在字符查不到时才 fallback 到字节 |
+| 兜底保证 | 任何 UTF-8 文本都可编码 | 同左 |
+
+**总结**：单字符（或单字节）token 的存在不是冗余，而是**递进兜底体系**——能用长子词就用长子词（最短序列），子词查不到就用单字符，单字符查不到就用字节。三层降级确保 `tokenize` 永远不会失败。
+
+### 2.5 `ignore_merges` 是什么
 
 `ignore_merges`（`llama_vocab::impl::ignore_merges`，声明 :1802）是一个开关：**在跑 BPE merge 之前，先查整个片段是不是已经在词表里**。如果是，直接当成一个 token，跳过 merge。
 

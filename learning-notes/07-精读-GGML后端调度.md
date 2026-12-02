@@ -3,6 +3,7 @@
 > 日期：2026-08-13 | 核心文件：`ggml/src/ggml-backend.cpp`（调度器）+ `ggml-backend.h`（接口）+ `ggml/src/ggml-alloc.c`（gallocr）
 > 前置：已读 `00a`（张量/计算图/后端）、`01`（构图）、`02`（Attention）、`03`（MoE），知道 `decode -> graph_compute -> ggml_backend_sched_graph_compute_async`。
 > 2026-08-17 修订：扩充为初学者详细版（split/显存复用图解）。
+> 2026-09-17 修订：补充总体流程图、切图 pass1/pass2 示例、执行流程图、best-fit 分配实例、MoE 合并连续段实例。
 
 ## 0. 为什么需要调度器
 
@@ -41,6 +42,28 @@
 ```
 
 `ggml_backend_sched_graph_compute_async`（:1889）本身极简：先 `reset`（:1892，若未重置），再 `alloc_graph`（:1896，若未分配），最后 `compute_splits`（:1901）。三步分别对应"清状态、画蓝图、动手干"。
+
+完整流程图（含 alloc 失败的 fallback 路径）：
+
+```
+ggml_backend_sched_graph_compute_async(sched, graph)              (:1889)
+ │
+ ├─ !is_reset && !is_alloc? ──是→ ggml_backend_sched_reset()      清空上一帧状态
+ │
+ ├─ !is_alloc? ──是→ ggml_backend_sched_alloc_graph()             (:1858)
+ │                    ├─ 1. split_graph()        pass1~5 切图（见「一」）
+ │                    └─ 2. alloc_splits()        给每个 split 分配 buffer
+ │                         │
+ │                         ├─ backend_ids 变化 或 gallocr 分配失败？(:1509)
+ │                         │    是 → synchronize 全部后端（防拷贝地址失效）
+ │                         │        → gallocr_reserve_n 重新测量+预留
+ │                         │        → 再 alloc 一次（昂贵路径，正常推理不走）
+ │                         └─ 否 → 直接用现有 buffer（快路径，
+ │                                  reserve 阶段已按最大图预留过）
+ │
+ └─ compute_splits()                                              (:1541)
+      对每个 split：① 拷输入 → ② graph_compute_async → ③ record event（见「二」）
+```
 
 ## 一个具体例子：6 节点图切成 3 个 split
 
@@ -124,6 +147,53 @@ pass 1 之后还有大量节点没分配（比如两个权重节点之间的 add
 
 后续 pass 3（:1152 升级到更高优先级后端）、pass 4（:1213 给 view_src 和 src 补全）、pass 5（:1245 真正切段、登记 inputs/copies）属于收尾。最终 `sched->splits[]` 数组里每个元素记录 `i_start`/`i_end`（节点区间）、`backend_id`、`inputs[]`、`n_inputs`。
 
+#### 例子：pass 1 + pass 2 逐步推演
+
+设后端注册顺序 `[CUDA, CPU]`（`n_backends = 2`，CPU 是最后一个），7 个节点的线性图：
+
+```
+#0 attn(GPU权重)  #1 add  #2 norm  #3 ffn(CPU权重)  #4 add  #5 norm  #6 attn2(GPU权重)
+```
+
+**pass 1 之后**（只有带权重线索的节点有归属，其余 `-1`）：
+
+| 节点 | #0 | #1 | #2 | #3 | #4 | #5 | #6 |
+|------|----|----|----|----|----|----|----|
+| pass1 | CUDA(`1.wgt`) | -1 | -1 | CPU(`1.wgt`) | -1 | -1 | CUDA(`1.wgt`) |
+
+**expand GPU down**（:1077，从前向后，`cur` 遇 CPU 归 -1）：
+
+- i=0：#0=CUDA → cur=CUDA
+- i=1：#1 未分配，cur=CUDA 且 GPU 支持 → #1=CUDA（`2.expd`）
+- i=2：#2 未分配 → #2=CUDA
+- i=3：#3=CPU（= n_backends-1）→ **cur=-1（CPU 不向下扩展）**
+- i=4：#4 未分配，cur=-1 → 保持 -1
+- i=5：#5 同上，保持 -1
+- i=6：#6=CUDA → cur=CUDA
+
+**expand GPU up**（:1098，从后向前）：
+
+- i=6：#6=CUDA → cur=CUDA
+- i=5：#5 未分配 → #5=CUDA
+- i=4：#4 未分配 → #4=CUDA
+- i=3：#3=CPU → cur=-1（挡住向上扩展）
+- i=2：#2 已是 CUDA → cur=CUDA
+
+**最终结果与切段**（pass 5）：
+
+| 节点 | #0 | #1 | #2 | #3 | #4 | #5 | #6 |
+|------|----|----|----|----|----|----|----|
+| 最终 | CUDA | CUDA | CUDA | CPU | CUDA | CUDA | CUDA |
+
+```
+Split 0 (CUDA): [#0 #1 #2]  --copy-->  Split 1 (CPU): [#3]  --copy-->  Split 2 (CUDA): [#4 #5 #6]
+```
+
+两个观察：
+
+1. **#4/#5 最终落在 GPU 而不是 CPU**：down 扫描在 #3 处被 CPU 截断（cur=-1），它们没被拉向 CPU；up 扫描从 #6 的 GPU 标记把 #5/#4 拉回 CUDA。这正是"CPU 标记不扩展"的效果——CPU 段被压缩到只剩权重真正在 CPU 的那个节点，其余夹缝节点归 GPU（算得快），且两个 GPU 段不会被 CPU 拉长的节点群切碎。
+2. **pass 5 还有一个隐藏切分条件**（:1274-1300）：即使相邻节点后端相同，如果某节点的 src 是**位于另一个不兼容后端的权重**，也会强制开新 split——目的是让前一段 offload 的权重显存尽早释放复用。MoE 场景每层专家权重都走这条路径。
+
 ## 二、执行：`ggml_backend_sched_compute_splits`（:1541）
 
 对每个 split 依序：
@@ -133,6 +203,28 @@ pass 1 之后还有大量节点没分配（比如两个权重节点之间的 add
    - 中间张量用 **event 异步** `wait`（:1570-1574）：`ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy])`，等的是"目标后端上同一 slot 的事件"，而不是源后端。
 2. **执行**（:1678）：`ggml_backend_graph_compute_async(split_backend, &split->graph)`。
 3. **记录 event**（:1717-1721）：`ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend)`，标记这个 slot 上的拷贝+执行完成，下次同 slot 复用时要等它。
+
+单 split 内部的完整决策流程：
+
+```
+for split in splits:
+ │
+ ├─ ① 拷贝 split->inputs[]（:1555，逐个 input）
+ │     ├─ 用户输入（GGML_TENSOR_FLAG_INPUT）？
+ │     │    是 → event_synchronize / synchronize → 同步 tensor_copy
+ │     │        （防止用户在异步拷贝完成前改写源数据，:1560-1567）
+ │     └─ 中间张量？
+ │          → event_wait（本 split 后端 × cur_copy slot 上次的事件，:1570-1574）
+ │          → 是 MoE 权重 且 首个 node 是 MUL_MAT_ID？
+ │          │    是 → 按需拷贝本次用到的专家（bitset + 合并连续段，见「三」）
+ │          │    否 → cpy_tensor_async 成功则异步拷；
+ │          │         失败则 synchronize + 同步拷贝退化（:1664-1672）
+ │
+ ├─ ② ggml_backend_graph_compute_async(split 后端, &split->graph)   (:1678)
+ │
+ └─ ③ ggml_backend_event_record(events[split后端][cur_copy])        (:1717)
+       标记本 slot 的拷贝+执行完成；下次同一 slot 复用前必须先 wait 它
+```
 
 ### 流水线：cur_copy 轮转
 
@@ -190,6 +282,25 @@ n_copies = 2（slot 轮转，事件同步）:
 | b    | t2 ~ t6 | 100    | 100  |
 | c    | t4 ~ t5 | 0      | 100  |  ← 与 a 共享偏移 0
 
+#### best-fit 的三种落点（`ggml_dyn_tallocr_alloc`，:201）
+
+查找顺序：先在**所有 chunk 的非末尾 free block** 里找能放下的最小块（:214-223）；找不到再看**各 chunk 的末尾块**（末尾块后面没有别的分配，允许把 chunk 撑大，用 `reuse_factor` 选最优，:225-246）；再不行就**新建 chunk**（:248-252）。
+
+例子：一个 chunk 当前的 free blocks（按地址序排列）：
+
+```
+[0, 64)    [64, 256)    [256, 1024)   ← 末尾块
+  64B         192B          768B
+```
+
+| 请求大小 | 走哪条路 | 结果 |
+|---------|---------|------|
+| 100 B   | 非末尾块 best-fit：64B 不够，192B 够且最小 | 从 [64,256) 切走 [64,164)，剩 [164,256) 92B |
+| 300 B   | 非末尾块（64B/92B）都不够 → 查末尾块 | 从 [256,...) 切走 [256,556)，`reuse_factor = 1024-256-300 = 468 > 0`，无需扩容 |
+| 2000 B  | 所有块都不够 | `new_chunk(2000)`：新开一个 chunk（对应 vbuffer 多 buffer 场景） |
+
+free 时与相邻空闲块合并（:311），所以上表的块边界会随分配/释放动态变化——这也是 a/b/c 例子里 c 能复用 offset 0 的前提。
+
 **为什么先跑"测量图"再分配**：实际推理中，第一帧（prompt 解码）的图比后续逐 token 生成的图大得多（KV cache 还在填充，节点更多）。`ggml_backend_sched_reserve`（:1847）会用 `measure_graph` 跑一遍 `split_graph` + `ggml_gallocr_reserve_n`（`ggml-alloc.c:961`），让 `ggml_dyn_tallocr` 把每个 chunk 的 `max_size` 推到最大值，再真正分配 backend buffer（:938 `ggml_vbuffer_alloc`）。这样后续每一帧都不会因为 buffer 不够而触发昂贵的重新分配（`ggml-backend.cpp:1509` 那条 fallback 路径只在节点数/形状变化时才走）。
 
 ### MoE 专家的按需搬运（:1576-1620）
@@ -211,6 +322,34 @@ n_copies = 2（slot 轮转，事件同步）:
 - 极端情况（top-1、batch=1）：只拷 1 个专家 = 117 MB，**省 64 倍**。
 
 这是大 MoE 模型（DeepSeek-V3、LLaMA4 等）能在 GPU 显存不够装全部专家时仍可推理的关键优化。
+
+#### 按需搬运的小例子：bitset + 合并连续段
+
+设 `n_expert = 8`、每 token top-2、batch = 3 tokens。`ids` 张量（`node->src[2]`，:1591）内容：
+
+```
+token0: [2, 5]
+token1: [3, 5]
+token2: [2, 7]
+```
+
+```
+① bitset 标记（:1610-1618）:  扫描 ids 的所有 (token, slot)，used = {2, 3, 5, 7}
+
+② 合并连续段（:1638-1660）:   从 0 号专家扫到 7 号，相邻命中合并成一段
+     段1 = [2, 3]   段2 = [5, 5]   段3 = [7, 7]
+
+③ 每段一次 tensor_set_async（:1624-1636）:
+     copy_experts(2,3):  从 src 偏移 2*expert_size 起拷 2*expert_size (+padding)
+     copy_experts(5,5):  偏移 5*expert_size，拷 1*expert_size (+padding)
+     copy_experts(7,7):  偏移 7*expert_size，拷 1*expert_size（最后一段不加 padding）
+```
+
+要点：
+
+- 拷贝量 = **4 个专家**（2/3/5/7）而不是 8 个；ids 命中越集中，段数越少，PCIe 事务越少（每段一次 `set_async`）。
+- padding = `min(expert_size, 512)` 字节：非最后一段会多拷一点，把段尾专家后面的数据也带过去，保证 CUDA MMQ 读到该专家 buffer 尾部时没有 NaN（:1633 注释）。
+- ids 张量本身也可能在 split->inputs 里还没拷到目标后端，此时回退读源后端的原始 ids（:1596-1602），并 `synchronize(ids_backend)` 确保数据就绪。
 
 ### 后端抽象（`ggml_backend_i`，`ggml-backend-impl.h:105`，`graph_compute` 在 :130）
 

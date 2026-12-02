@@ -3,6 +3,7 @@
 > 日期：2026-08-13 | 核心文件：`src/llama-kv-cache.cpp`（2632 行）、`src/llama-kv-cells.h`（535 行）
 > 2026-08-17 修订：扩充为初学者详细版（显存计算例子等）
 > 2026-08-27 修订：3.3 节补全 unified/non-unified 的语义、演化史与取舍（seq vs stream、#14363/#16736）
+> 2026-09-04 修订：第 2 节新增「KV cache 量化」小节
 > 前置：已读 `01/02`，知道 attention 里 `cpy_k/cpy_v`(写) 与 `get_k/get_v`(读) 的图节点。
 
 ## 0. 为什么需要 KV cache：没有它会怎样？
@@ -82,6 +83,42 @@ bytes_per_token_per_layer = 2 * n_head_kv * n_embd_head * sizeof(type)
 - 代码落点就是 3.1 节提到的 `llama_kv_cache_dsa`（DSA = DeepSeek Attention），它内部用 `kv_mla` / `kv_lid` 两份 `llama_kv_cache`（`llama-kv-cache-dsa.h:79-80`）为"解耦位置部分 + 压缩主体"服务。是否走 MLA 由模型在 GGUF 里的架构决定。
 
 > 源码里这个大小由 `size_k_bytes()` / `size_v_bytes()`（`llama-kv-cache.cpp:1806` / `:1816`）实际统计；构造函数末尾 `LLAMA_LOG_INFO(... KV buffer size ...)`（`:303`）和总览行（`:313`）会打印实际 MiB，可以对着 `llama-server` 启动日志验证上面的手算。
+
+#### 补充：KV cache 也能量化（-ctk / -ctv）
+
+§2 的账还能再压：K/V 张量不必用 f16 存，llama.cpp 允许给 K、V 分别指定量化类型。
+
+- **开关**：`-ctk q8_0` / `-ctv q8_0`（`--cache-type-k/-v`，`common/arg.cpp:2050-2074`），默认 F16（`llama-context.cpp:3472-3473`）。
+- **允许类型**：F32/F16/BF16/Q8_0/Q4_0/Q4_1/IQ4_NL/Q5_0/Q5_1（`common/arg.cpp:352-362`）。注意全是「朴素格式」阵营——没有 K/IQ 系列，原因见下。
+
+**机制与权重量化的对照**（权重量化详见 `06` 笔记）：
+
+| | 权重量化（离线，`06`） | KV cache 量化（在线） |
+|---|---|---|
+| 时机 | llama-quantize 跑一次 | 每个 token 写入时现做 |
+| 入口 | `llama_model_quantize()` | K/V 张量创建时就用量化类型（`llama-kv-cache.cpp:245-246`，§2 公式里的 `sizeof(type)` 换成 `ggml_row_size` 即可），写入走 `ggml_set_rows`（`:1323`/`:1358`，即 6.1 节的写路径）边写边量化 |
+| block 布局 | `06` §2 的格式 | 完全同款（32 一块 + fp16 scale），复用同一套 ggml 量化基建 |
+| 读出 | matmul 内核 vec_dot（`06` §7） | K 完全同款：attention 里 Q 对 K 每行做点积 = mul_mat，量化块直接进 vec_dot 内核 |
+| 校准 | 可选 imatrix | 无——逐 token 现算，没有离线校准的机会 |
+
+为什么没有 K/IQ 系列：KV 量化发生在运行时逐行写入，走不了离线校准；格点越复杂内核解包越贵，而 cache 读写发生在**每个 token 每层**，用最简单、所有后端都有最深优化的格式最划算。
+
+**两条硬约束**（都已在源码核实）：
+
+1. **量化 V 必须 Flash Attention**：非 FA 时启动直接报错（`llama-context.cpp:403`、`:3546-3549`）。机制原因：K 的读出是「Q 对 K 每行点积」= mul_mat，量化友好；V 的读出是「注意力权重对 V 行加权求和」，不是 vec_dot，非 FA 路径需要 f32 的 V，只有 FA 内核能在块级反量化。
+2. **FA + 量化 V 还要求 `n_embd_head_v` 能被该类型 block size 整除**（`:3535-3543`），如 q4_0 的 block 是 32，Qwen2.5-0.5B 的 `n_embd_head=64` 恰好满足。
+
+另外，量化 K/V 时会自动启用 **attn_rot（Hadamard 旋转）**：写入前对 head 维做旋转、压平离群值以降低量化误差（判定与生成 `llama-kv-cache.cpp:333-348`/`:356-371`，构图输入 `:1408-1444`，源自 PR #21038），可用环境变量 `LLAMA_ATTN_ROT_DISABLE` 关闭。
+
+**账怎么变小**（沿用本节 Qwen2.5-0.5B、4096 ctx、f16 时 48 MB 的例子）：
+
+```
+q8_0（8.5 bpw）: 48 * 8.5/16 = 25.5 MB   <- 体积减半、近乎无损，首选
+q5_0（5.5 bpw）: 48 * 5.5/16 = 16.5 MB
+q4_0（4.5 bpw）: 48 * 4.5/16 = 13.5 MB   <- K 常可接受，V 更敏感
+```
+
+经验法则：q8_0 几乎白拿；4-bit 先试 K（K 误差影响注意力打分，经 softmax 后相互牵制），V 的误差直接进入输出残差流、不被归一化稀释，所以更敏感，须配 FA + attn_rot 实测。与 GQA/MLA 的关系：**GQA 省「份数」、MLA 省「每份的维度」、量化省「每元素的 bit」**——作用在不同维度，可叠加。
 
 ## 3. 核心概念：cell / slot / sequence / stream
 
@@ -558,6 +595,7 @@ n_ctx(实际) = cparams.n_ctx   (默认来自 GGUF metadata，可被 -c 覆盖)
 这个「写新读旧」就是 KV cache 让自回归每 token 生成开销近似 O(1)（而非 O(n) 重算）的根本原因。
 
 ## 9. 追问方向
+- attn_rot（Hadamard 旋转）对 4-bit KV 的实际收益与开销，以及它和 2 节量化小节里各格式的组合效果（PR #21038）
 - `find_slot` 的复用启发式（如何选最合适被顶掉的 cell）-- SWA 复用之外还有没有更细的策略？
 - 上下文回收策略如何与 server 的 `SLOT_STATE` 状态机联动
 - DSA cache（`llama-kv-cache-dsa.cpp`）与普通 cache 的差异（顺带：MLA 在编译/运行时还会受哪些超参影响？）
