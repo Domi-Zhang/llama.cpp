@@ -1,9 +1,11 @@
 # 精读：MoE-FFN 构图（build_moe_ffn，路由器 + top-k）
 
 > 日期：2026-08-13 | 核心文件：`src/llama-graph.cpp:1454` `build_moe_ffn`
-> 前置：已读 `01`，知道 MoE 分支在 `build_ffn` 的 else 分支触发。
+> 前置：已读 `01`。模型层按 `layer.ffn_gate_inp` 是否存在二选一：稠密层走 `build_ffn`，MoE 层走 `build_moe_ffn`（二者并列，不是 `build_ffn` 的 else 分支）。
 > 触发条件：`layer.ffn_gate_inp != nullptr`（存在路由器权重）。
+> 衔接：专家按需搬运见 `07 §5`；MoE 的 LoRA 叠加见 `17 §3.3`；哪些架构是 MoE 见 `08b §2`。
 > 2026-08-17 修订：扩充为初学者详细版（路由数值例子等）。
+> 2026-12-08 补强：`ids`/`weights` 多 token 数值表、`mul_mat_id` 槽位展开表、LoRA 与架构交叉引用。
 > 记法约定：ggml 张量维度用花括号 `ne = {d0, d1, ...}`（`ne[0]` 是连续维，见 `00a`）；中括号仅用于 C 下标/元素列表；引用的 ggml 源码注释保持原样不动。
 
 ## 为什么需要 MoE：稀疏激活 vs 稠密
@@ -80,6 +82,36 @@ cur (归一化后的输入, [n_embd, n_tokens])
   └─ ⑥ 加权合并    out = Σ weights[i] * expert_out[i]
 ```
 
+### 调用链
+
+```
+models/<arch>.cpp 层循环
+ ├─ 稠密层: build_ffn :1267
+ └─ MoE 层: build_moe_ffn :1454
+              └─ return build_moe_ffn :1496   # 重载转发，非递归
+                   ├─ build_lora_mm(gate_inp,cur) :1527   # probs_in 非空则跳过
+                   ├─ gating_op: softmax/sigmoid/raw :1539-1554
+                   ├─ [可选] group routing: argsort_top_k x2 + set_rows :1578-1599
+                   ├─ argsort_top_k(probs,k) :1602 -> {k,L} I32
+                   ├─ reshape probs -> get_rows :1612-1615 -> weights {1,k,L}
+                   │     (+softmax/norm/scale :1619-1644)
+                   ├─ [分支] gate_up_exps 合并或分开: build_lora_mm_id :1661-1709
+                   ├─ swiglu/geglu split :1713-1778
+                   ├─ build_lora_mm_id(down) :1780
+                   ├─ [分支] LLaMA4 weight_before_ffn :1651 / 常规 mul :1793
+                   └─ loop i=0..k-1: view_2d :1805 -> ggml_add :1817
+```
+
+| 函数 | 输入形状 | 输出/副作用 | 调用者 |
+|---|---|---|---|
+| build_ffn :1267 | cur `{n_embd,L}` + up/gate/down | `{n_embd,L}` | 模型稠密分支 |
+| build_moe_ffn :1454 | 同上（无 bias） | 转发到 :1496 | 模型 MoE 分支 |
+| build_moe_ffn :1496 | cur + 专家权重 | moe_out `{n_embd,L}`；:1647/:1797 展开 | :1454 或直接调用 |
+| ggml_argsort_top_k :1602 | probs `{n_expert,L}` | I32 `{k,L}` | :1496 |
+| ggml_get_rows :1615 | probs `{1,n_expert,L}` | weights `{1,k,L}` | :1496 |
+| build_lora_mm_id :1116 | cur `{n_embd,1,L}` | `{n_ff or n_embd,k,L}` | :1496 |
+| ggml_add :1817 | `{n_embd,L}` | `{n_embd,L}` | :1496 |
+
 ## 逐段说明
 
 ### ① 路由器打分（`llama-graph.cpp:1527`）
@@ -142,6 +174,69 @@ cur (归一化后的输入, [n_embd, n_tokens])
 - down（`llama-graph.cpp:1780`）：再一次 `mul_mat_id` 把 `{n_ff, n_expert_used, n_tokens}` 投影回 `{n_embd, n_expert_used, n_tokens}`。
 - 加权（`llama-graph.cpp:1792-1795`）：非 LLaMA4 情况下 `experts = mul(experts, weights)`，把每个专家的输出按权重缩放。
 - 合并（`llama-graph.cpp:1799-1820`）：对 `n_expert_used` 维切 `n_expert_used` 个 `ggml_view_2d`，依次 `ggml_add` 累加成 `{n_embd, n_tokens}`。这里循环上限用 `hparams.n_expert_used` 而非入参 `n_expert_used`，是为了 warmup 时不至于生成过多 add 节点（注释里提到 PR #14753）。
+
+### 形状实例：4 专家 top-2
+
+沿用上面的手算输入（`logits=[0.1,2.0,1.5,-0.5]`），取 `n_expert=4, top-2, n_embd=2, n_ff=3, L=1`：
+
+- `build_lora_mm(gate_inp,cur)` -> logits `{4,1}`；softmax -> probs `{4,1}` ≈ `[0.0814,0.5441,0.3300,0.0447]`。
+- `argsort_top_k` -> selected `{2,1}` = `[1,2]`；probs reshape 成 `{1,4,1}`。
+- `get_rows` -> weights `{1,2,1}` = `[0.5441,0.3300]`；cur reshape `{2,1,1}`。
+- 分开路径：up/gate 各一次 `build_lora_mm_id`（`{2,3,4}` x `{2,1,1}`）-> `{3,2,1}`；swiglu -> `{3,2,1}`。
+- down `build_lora_mm_id` -> `{2,2,1}`；`mul(weights)` -> `{2,2,1}`。
+- 两个 `view_2d` 得 `{2,1}`，`ggml_add` -> moe_out `{2,1}` = `0.5441*e1 + 0.3300*e2`，与第 5 步手算一致。
+- 有 shared expert 时（`deepseek.cpp:161-168`）在 :1496 返回后再加一次 `build_ffn` 的结果。
+
+### ids 张量的数值表（L=3, k=2）
+
+单 token 的例子看不出 `mul_mat_id` 的索引语义，换成 3 个 token、6 个专家、top-2。假设路由后每个 token 选中的专家和权重是：
+
+| token t | 选中专家 `ids[0,t], ids[1,t]` | 权重 `weights[0,t], weights[1,t]` |
+|---|---|---|
+| 0 | 2, 4 | 0.60, 0.40 |
+| 1 | 0, 2 | 0.70, 0.30 |
+| 2 | 5, 1 | 0.55, 0.45 |
+
+`selected_experts` 的 ggml 形状是 `{n_expert_used, n_tokens}` = `{2, 3}`，`ne[0]` 是最内层（槽位 e），所以内存里按 token 连续存放：
+
+```
+ids (I32) =
+  e=0: [ 2,  0,  5 ]     <- 每个 token 的第 0 槽专家
+  e=1: [ 4,  2,  1 ]     <- 每个 token 的第 1 槽专家
+```
+
+`weights` 形状 `{1, 2, 3}`，同理：
+
+```
+weights =
+  e=0: [0.60, 0.70, 0.55]
+  e=1: [0.40, 0.30, 0.45]
+```
+
+`mul_mat_id` 展开后实际做的 6 次矩阵乘（`as` 是专家权重栈，`b[:,e,t]` 是 token t 在第 e 槽的输入）：
+
+| t | e | `ids[e,t]` | 计算的专家 | 输出槽 `c[:,e,t]` |
+|---|---|---|---|---|
+| 0 | 0 | 2 | `W_exp2 @ x_0` | 槽 (0,0) |
+| 0 | 1 | 4 | `W_exp4 @ x_0` | 槽 (1,0) |
+| 1 | 0 | 0 | `W_exp0 @ x_1` | 槽 (0,1) |
+| 1 | 1 | 2 | `W_exp2 @ x_1` | 槽 (1,1) |
+| 2 | 0 | 5 | `W_exp5 @ x_2` | 槽 (0,2) |
+| 2 | 1 | 1 | `W_exp1 @ x_2` | 槽 (1,2) |
+
+两个 token 选中同一个专家（这里专家 2 被 t=0 和 t=1 各用一次）时，`mul_mat_id` 会做两次独立的矩阵乘，**不会**把两个 token 拼成一个 batch 走一次 GEMM——除非后端做了 grouped GEMM 的合并优化。最后加权合并 `experts * weights` 再沿 e 维相加：
+
+```
+out_0 = 0.60 * c[:,0,0] + 0.40 * c[:,1,0]
+out_1 = 0.70 * c[:,0,1] + 0.30 * c[:,1,1]
+out_2 = 0.55 * c[:,0,2] + 0.45 * c[:,1,2]
+```
+
+这就是图里 `for i in 0..k-1: view_2d -> add` 那段的实际含义：沿 `ne[1]`（槽位维）切两片，逐片相加。
+
+MoE 层挂 LoRA 时走的是 `build_lora_mm_id`（`llama-graph.cpp:1116`）：主项仍是 `ggml_mul_mat_id`，LoRA 项用同一个 `ids` 再做两次 `mul_mat_id`（A 降维、B 升维），最后按 `alpha/r` 缩放相加。细节见 `17 §3.3`。
+
+哪些模型是 MoE：看 GGUF metadata 里 `n_expert > 1`，源码侧是 `layer.ffn_gate_inp != nullptr`。`08b` 的架构表里 DeepSeek 系、Mixtral、Qwen3-MoE、LLaMA4、Grok 等都属于这一类。
 
 ## 关键算子深入：`ggml_argsort_top_k` 与 `ggml_mul_mat_id`
 

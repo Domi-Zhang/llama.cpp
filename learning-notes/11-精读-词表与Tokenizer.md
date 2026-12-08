@@ -1,8 +1,10 @@
 # 精读：词表与 Tokenizer（llama-vocab.cpp）
 
 > 2026-08-17 修订：扩充为初学者详细版（BPE 手算例子等）
+> 2026-12-08 补强：§7.1 chat 消息 -> 模板 -> token ids 端到端、§7.2 BOS/EOS/EOG 判停
 > 日期：2026-08-13 | 核心文件：`src/llama-vocab.cpp`（+ `src/llama-vocab.h`）
 > 前置：读过 `00`（采样拿到的 token id 要回显成文本）。llama.cpp **内置** tokenizer，不依赖 HF tokenizers。
+> 衔接：模板渲染见 `13`；采样判停见 `05`；server 流式 UTF-8 守护见 `12b`。
 
 ## 1. 为什么需要 tokenization
 
@@ -237,6 +239,46 @@ llama_tokenize(model, text, ...)
 - **第 2 步** `tokenizer_st_partition`（:3116）按特殊 token（如 `<|im_start|>`）把文本切成片段，避免把特殊 token 当普通文本编码。
 - **第 3 步 BPE 分支**（:3345）里，`llm_tokenizer_bpe_session::tokenize`（:597）先 `unicode_regex_split` 用 `regex_exprs` 把片段再切成子片段（pre-tokenize），然后对每个子片段跑 BPE merge（用 `add_new_bigram` + 优先队列，:720-744），最后查表（:692-714）输出 token。
 
+#### 5.1.1 具体输入逐步走查
+
+假设 LLaMA-3 词表、`add_special=true`、`parse_special=true`；该 pre 类型 `ignore_merges=true`、`add_bos=true`、`add_eos=false`（`src/llama-vocab.cpp:2093-2123`）。输入 20 字节：`你好<|im_end|>🌍`（`你好` 占 0..6，`<|im_end|>` 占 6..16，`🌍` 占 16..20）。
+
+```
+raw_text="你好<|im_end|>🌍"
+  |
+  v impl::tokenize :3279  fragment_buffer=[RAW(0,6)]
+  v tokenizer_st_partition :3116  # cache_special_tokens 按长度降序匹配
+fragments = [ RAW(0,6)="你好" | TOKEN(128009) | RAW(16,4)="🌍" ]
+  |
+  +-- RAW "你好" --> llm_tokenizer_bpe_session::tokenize :597
+  |     unicode_regex_split :1216 -> ["你好"]   # LLaMA3 正则 :283-290, \p{L}+
+  |     byte_encode -> 6 个字节符号
+  |     BPE merge :635-667 + add_new_bigram :720
+  |        词表有 "你好" -> 1 个 id；否则拆 "你"+"好"
+  |     => [ID_你好]
+  +-- TOKEN --> session->append :3376 => 128009
+  +-- RAW "🌍" --> 正则 -> ["🌍"] -> byte_encode 成 4 个符号
+        merge 无 rank，查表 :693 返回 NULL -> byte fallback :695-711
+        text_to_token(单字节) => 4 个字节 token
+  |
+  v append_eos :573 不加（add_eos=false）
+output = [128000(BOS), ID_你好, 128009, ID_🌍0..ID_🌍3]
+```
+
+说明：128000/128009 是 LLaMA-3 约定的 BOS 与 `<|im_end|>` id；`ID_你好`、`ID_🌍` 由具体 GGUF 词表决定，这里用占位。若 `parse_special=false`，CONTROL 类特殊 token 会被跳过（:3122-3124），`<|im_end|>` 留在 RAW 文本里按普通文本切分。
+
+| 层（file:line） | 输入 | 返回 / 输出 | 失败分支 |
+|---|---|---|---|
+| `llama_tokenize` (:4303) | C 串、cap | `int32_t` token 数 | 直接转调 |
+| `llama_vocab::tokenize` (char*) :4022 | 同上 | 写 `tokens`，返回个数 | 超过 `n_tokens_max` 返回负数；超 int32 返回 `INT32_MIN` (:4030-4038) |
+| `impl::tokenize` :3279 | 文本、flags | id 向量；**不返回 offset** | tokenizer 未初始化触发 `GGML_ASSERT` (:3283) |
+| `tokenizer_st_partition` :3116 | `forward_list` | 原地改写为 RAW/TOKEN 片段 | `parse_special=false` 跳过 CONTROL/UNKNOWN；LSTRIP/RSTRIP 去空白 (:3165-3198) |
+| `unicode_regex_split` (unicode.cpp:1216) | 文本、regex | `vector<string>`（可选 byte-encode） | `std::regex_error` 抛 `runtime_error` |
+| `llm_tokenizer_bpe_session::tokenize` :597 | 片段文本 | 追加 id 到 `output` | 整词命中走 `ignore_merges` (:612)；查表 NULL 走字节回退，找不到的字节被静默丢弃 (:708) |
+| `add_new_bigram` :720 | 左右符号 | 入优先队列 | `find_bpe_rank < 0` 不入队 (:731) |
+
+边界要点：公开 API 没有 offset 数组；offset 只存在于内部 `fragment_buffer_variant` 的 `offset/length`（字节偏移，:1736-1762），`unicode_regex_split` 内部 offset 是码点计数。
+
 ### 5.2 缓存的作用
 
 `impl::cache_token_to_piece`（声明 :1815）是一个长度为 `n_tokens` 的字符串数组，加载时（:2918 起）一次性把每个 token 的 `token_to_piece(id, special=true)` 结果算好存进去。运行时 `impl::token_to_piece(llama_token)`（:3602-3604）只是 `return cache_token_to_piece.at(token)`，O(1) 查表，避免每次 detokenize 都重新算 whitespace 转义之类。
@@ -284,6 +326,57 @@ llama.cpp 的处理：
 - 回显文本：`llama_token_to_piece`（:4314，id -> 文本片段写入 buf）；`common_token_to_piece`（`common/common.cpp:1692`）是它的 C++ 包装，返回 `std::string`。
 - 反向：`llama_byte_to_token`（`:3818`）把单字节映射成词表里的 byte token；`text_to_token`（:3848）查整串是否在词表里。
 - 服务端 `server-context.cpp` 在流式输出时用 `validate_utf8` 守护 UTF-8 边界（见 5.3）。
+
+### 7.1 端到端：一条 chat 消息怎么变成 token ids
+
+前面都是「给定文本怎么切」，但真实入口是 JSON 消息。完整链路是 **JSON messages -> Jinja 模板渲染成字符串 -> tokenize -> batch**：
+
+```mermaid
+flowchart LR
+    J["messages<br/>role/content"] --> T["Jinja 模板渲染<br/>server-common.cpp:1083"]
+    T --> S["模板字符串<br/>含特殊标记"]
+    S --> ST["tokenizer_st_partition<br/>特殊 token 单独切出"]
+    ST --> TK["BPE/SPM 编码普通文本"]
+    TK --> IDS["token ids<br/>[BOS?, 特殊标记, 文本 id, EOG]"]
+    IDS --> B["llama_batch"]
+```
+
+以 ChatML 风格模板（Qwen/多数模型）为例，消息 `{"role":"user","content":"1+1=?"}` 渲染后是：
+
+```
+<|im_start|>user
+1+1=?<|im_end|>
+<|im_start|>assistant
+```
+
+tokenize（`parse_special=true`）后大致得到：
+
+| 片段 | 类型 | 结果 |
+|---|---|---|
+| `<\|im_start\|>` | 特殊 token（CONTROL） | 直接查表得一个 id（Qwen2.5 为 151644） |
+| `user\n1+1=?` | RAW 文本 | 按 BPE 切成若干普通 token |
+| `<\|im_end\|>` | 特殊 token | 一个 id（Qwen2.5 为 151645） |
+| `<\|im_start\|>assistant\n` | 特殊 + 文本 | 一个特殊 id + `assistant` 子串的 token |
+
+几个关键点：
+
+1. **模板字符串里的特殊标记必须由 `parse_special=true` 处理**，否则 `<|im_start|>` 会被切成普通字符（`<`、`|`、`im`……），模型看到的是字面文本而不是控制 token——这是「模板对了但模型不听话」的最常见原因。
+2. **`add_special` 控制是否自动加 BOS/EOS**：模板通常自己写了起始标记，所以 server 渲染时会根据模板能力（`caps`）决定是否再补 BOS，避免重复。相关逻辑在 `13` 的 `common_chat_templates_apply`。
+3. **assistant 的起始串是「预填充」**：渲染结果末尾的 `<|im_start|>assistant\n` 会一起 tokenize 进 prompt，模型从下一个 token 开始生成；不需要让模型自己输出角色标记。
+
+### 7.2 BOS / EOS / EOG：什么时候停止生成
+
+三个概念容易混：
+
+| 名称 | 含义 | 例子（Llama-3） | 由谁决定 |
+|---|---|---|---|
+| BOS | begin of sequence，序列起始 | 128000 | 模板/tokenizer 的 `add_bos` |
+| EOS | end of sequence，序列结束 | 128001 | 模型训练约定 |
+| EOG | end of generation，任何应停止生成的 token 集合 | 128001(EOS) + 128009(`<\|im_end\|>`) | 词表属性 `tokenizer.ggml.token_type` 里的 CONTROL/EOS 标记 |
+
+采样侧（`05`）每采出一个 token 都要问 `llama_vocab_is_eog(vocab, tok)`（`include/llama.h:1071`，实现 `src/llama-vocab.cpp:4121`），为真就停止。server 在 `post_decode` 里两处用到：流式循环判断是否继续（`tools/server/server-context.cpp:1866`）和最终判停（`:1958`）。
+
+**为什么需要 EOG 而不只看 EOS**：chat 模型用 `<|im_end|>` 这类「回合结束符」终止回复，它不一定等于训练时的 EOS。llama.cpp 在加载词表时把 `tokenizer.ggml.token_type` 标记为 CONTROL/EOS 的 token 汇总成 EOG 集合（`is_eog`，`src/llama-vocab.cpp:3051`），采样停止条件就覆盖了所有「该停」的 token。如果自定义模型漏标 EOG，表现为「模型一直生成到上下文用尽也不停」——这时该查 GGUF 的 token_type，而不是采样参数。
 
 ## 8. 为什么 llama.cpp 自带 tokenizer
 

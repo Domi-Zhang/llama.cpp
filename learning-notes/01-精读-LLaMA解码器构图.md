@@ -4,7 +4,9 @@
 > 学习目标：理解一次前向的 transformer 计算图如何逐层构建，读完能对照源码讲清一层 transformer 的每一步。
 > 日期：2026-08-13（初稿）/ 2026-08-17（扩充版）
 > 核心文件：`src/models/llama.cpp`（架构构图）+ `src/llama-graph.cpp`（构件辅助）
+> 2026-12-08 补强：单层数据流改 Mermaid、与 RoPE/LoRA 专题的交叉引用
 > 前置：已读 `00-主流程`，知道 `decode()` -> `model.build_graph()`；了解 ggml 张量是列主序、`ne[0]` 是连续维（ne/nb 概念详见 `00a-张量与计算图基础`，未读可先记住"`ne` 是各维长度、`nb` 是各维步长，`ne[0]` 对应最内层连续维"）。
+> 衔接：RoPE 的参数与类型见 `01b`；第 ② 步的 LoRA 叠加见 `17 §3`；attention 内部见 `02`；MoE 分支见 `03`。
 
 ***
 
@@ -367,14 +369,31 @@ case LLM_FFN_SILU:
 
 ### 数据流速览（一层内张量名字）
 
+```mermaid
+flowchart LR
+    inpL["inpL<br/>{n_embd, n_tokens}"] --> RMS1["RMSNorm<br/>attn_norm"]
+    RMS1 --> cur1["cur"]
+    cur1 --> QKV["build_qkv<br/>W_q/W_k/W_v<br/>(+LoRA)"]
+    QKV --> Q["Qcur {d,H,L}"]
+    QKV --> K["Kcur {d,Hkv,L}"]
+    QKV --> V["Vcur {d,Hkv,L}"]
+    Q --> ROPE["RoPE<br/>ggml_rope_ext"]
+    K --> ROPE
+    V --> ATT["build_attn<br/>写 KV cache + 读历史"]
+    ROPE --> ATT
+    ATT --> O["attn_out<br/>{n_embd,L}"]
+    O --> RES1(("+"))
+    inpL --> RES1
+    RES1 --> ffn_inp["ffn_inp"]
+    ffn_inp --> RMS2["RMSNorm<br/>ffn_norm"]
+    RMS2 --> FFN["SwiGLU FFN<br/>或 build_moe_ffn"]
+    FFN --> ffn_out["ffn_out"]
+    ffn_out --> RES2(("+"))
+    ffn_inp --> RES2
+    RES2 --> nxt["inpL 下一层"]
 ```
-inpL ──RMS──▶ cur ──QKV──▶ {Qcur,Kcur,Vcur} ──RoPE──▶ {Q,K,V} ──Attn(KV cache)──▶ attn_out
-  │                          (3D 按头)                                             │
-  └─────────────── inpSA(预留副本) ←───────────────────────────────────────────────┘
-                                │ + (⑤残差)
-                                ▼
-                             ffn_inp ──RMS──▶ cur ──SwiGLU FFN──▶ ffn_out ──+──▶ inpL(下一层)
-```
+
+对应的源码落点：`QKV` 是 `build_qkv`（`src/llama-graph.cpp:1190`），`ROPE` 在 `src/models/llama.cpp:146/152`，`ATT` 是 `build_attn`（`src/llama-graph.cpp:2226`），两个 `+` 是残差 `ggml_add`。注意 **V 不经过 RoPE**（只转 Q/K，理由见 `15 附录 B §6`），所以图中 RoPE 只连 Q、K 两条边。
 
 #### 一层内可训练参数清单（以 Qwen2.5-0.5B 为例）
 

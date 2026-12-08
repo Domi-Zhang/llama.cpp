@@ -4,7 +4,9 @@
 > 2026-08-17 修订：扩充为初学者详细版（显存计算例子等）
 > 2026-08-27 修订：3.3 节补全 unified/non-unified 的语义、演化史与取舍（seq vs stream、#14363/#16736）
 > 2026-09-04 修订：第 2 节新增「KV cache 量化」小节
+> 2026-12-08 补强：cell 状态迁移图、q8_0 逐块数值例
 > 前置：已读 `01/02`，知道 attention 里 `cpy_k/cpy_v`(写) 与 `get_k/get_v`(读) 的图节点。
+> 衔接：六种 memory 实现见 `04b`；多序列的 `seq_cp` 语义与 prompt cache 见 `16 §5`、`12b §4`；量化格式细节见 `06 §2`。
 
 ## 0. 为什么需要 KV cache：没有它会怎样？
 
@@ -102,6 +104,27 @@ bytes_per_token_per_layer = 2 * n_head_kv * n_embd_head * sizeof(type)
 | 校准 | 可选 imatrix | 无——逐 token 现算，没有离线校准的机会 |
 
 为什么没有 K/IQ 系列：KV 量化发生在运行时逐行写入，走不了离线校准；格点越复杂内核解包越贵，而 cache 读写发生在**每个 token 每层**，用最简单、所有后端都有最深优化的格式最划算。
+
+**q8_0 逐块数值例**（块大小 32，block 结构 = 1 个 fp16 scale `d` + 32 个 int8）。设某个 K 向量的前 32 个分量里 `max|x| = 0.812`：
+
+```
+d = max|x| / 127 = 0.812 / 127 = 0.006394
+写入时：q_i = clamp(round(x_i / d), -127, 127)     （ggml 的 from_float）
+读出时：x_i' = q_i * d
+```
+
+抽 4 个分量算：
+
+| 原值 x | `x/d` | `round` 后 q | 反量化 x' | 误差 |
+|---|---|---|---|---|
+| 0.120 | 18.77 | 19 | 0.1215 | +0.0015 |
+| -0.340 | -53.18 | -53 | -0.3389 | +0.0011 |
+| 0.005 | 0.78 | 1 | 0.0064 | +0.0014 |
+| 0.800 | 125.1 | 125 | 0.7993 | -0.0007 |
+
+每块 32 个值占 `32 * 1 + 2 = 34` 字节，而 f16 同样 32 个值占 64 字节 -> `34/32*8 = 8.5 bpw`。最大绝对误差不超过 `d/2 ≈ 0.0032`，即约 0.4% 的相对量级（相对 `max|x|` 而言）。这就是「q8_0 近乎无损」的来源：一个 scale 把整块压进 int8 的量程，误差被限制在半个格以内。
+
+写入路径的落地：`cpy_k` 生成的 `ggml_set_rows` 目标张量是量化类型时，CPU 后端在 `ggml_compute_forward_set_rows_f32`（`ggml/src/ggml-cpu/ops.cpp:4984-5030`）里取 `ggml_get_type_traits_cpu(dst->type)->from_float`，把 f32 源行直接量化写进目标行——所以确实不存在「先存 f32 再转」的中间态。
 
 **两条硬约束**（都已在源码核实）：
 
@@ -390,6 +413,34 @@ seq[i]: {s0,s1} {s0,s1}  {s0}   {s0}   {s0}   {s1}   {s1}   {s1}
 
 这就是「共享 prefix 省 cache」的实现本质：靠 bitset 多 sequence 标记 + 引用计数式的回收。
 
+把单个 cell 的一生画成状态迁移（括号里是 `seq[i]` 位集的取值）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> Empty: 初始
+    Empty --> S0: apply_ubatch 写 token<br/>seq={s0}
+    S0 --> S0: 继续写 s0 的新 token
+    S0 --> Shared: seq_cp(s0 -> s1)<br/>seq={s0,s1}
+    Shared --> S1: seq_rm(..., s0)<br/>seq={s1}
+    Shared --> S0: seq_rm(..., s1)<br/>seq={s0}
+    S1 --> Empty: seq_rm(..., s1)<br/>位集清空
+    S0 --> Empty: seq_rm(..., s0)
+    Empty --> Recycled: find_slot 重新选中
+    Recycled --> [*]
+    note right of Shared: K/V 数据行只有一份<br/>两个 seq 读同一行
+    note right of Empty: 只有位集为空才算真正空闲<br/>cells.is_empty(i)
+```
+
+三条规则对应三个动作：
+
+| 动作 | bitset 变化 | K/V 数据行 | 典型场景 |
+|---|---|---|---|
+| `apply_ubatch` 写新 cell | 从空到 `{seq}` | 新写入 | 每轮 decode |
+| `seq_cp(src, dst)` 同 bank | 加 dst 位（K/V 不动） | 仍一份 | prompt cache 复用、beam 分叉 |
+| `seq_rm(seq, [p0,p1))` | 摘掉 seq 位；空了才回收 | 位集非空则保留 | 滑窗、请求结束 |
+
+图中最反直觉的一条是 `Shared -> S1`：删掉 s0 后 cell **没有**变空，因为 s1 还在用。如果实现按「seq_id 单一归属」存 cell（比如每行只记一个 owner），这个 cell 要么被误删（s1 输出崩），要么得复制一份（丧失共享收益）。bitset 是同时支持「共享」与「引用计数回收」的最小结构。
+
 ## 4. 一次推理的 cache 生命周期
 
 ```
@@ -404,6 +455,61 @@ seq[i]: {s0,s1} {s0,s1}  {s0}   {s0}   {s0}   {s1}   {s1}   {s1}
   │
 回收     update() :826 / seq_* 系列   上下文超限时回收最旧的 cell
 ```
+
+#### 4.1 完整调用链：写新读旧
+
+上面是高层视角。展开到函数级，一次 `llama_decode` 的 KV 相关路径是：
+
+```text
+llama_decode                      llama-context.cpp:4054
+ `- ctx->decode                             :1680
+    |- balloc->init 失败 -> -1              :1731
+    |- memory_update(false)                 :1766   # 先处理挂起的 shift/copy
+    |   `- init_update :768 -> mctx->apply :792
+    |        `- kv->update :826              # 执行 copy / K-shift
+    |- init_batch :1771                      # 切 ubatch
+    |   `- split_simple/split_equal :722 -> prepare :760
+    |        `- find_slot :778               # 只读预演，不改 cells
+    |        `- apply_ubatch :801 -> 回滚 :807
+    |- do { process_ubatch :1843
+    |     |- mctx->apply :1305 -> apply_ubatch :2546   # 正式落元数据
+    |     |- build_graph :1337 -> build_attn :2311
+    |     |    |- cpy_k :2349 / cpy_v :2350   # 写 cache
+    |     |    `- get_k :2356 / get_v :2357   # 读全量历史
+    |     `- graph_compute
+    |   } while (mctx->next())
+    `- 失败: memory->seq_rm(...) :1865 -> 返回 2/-2/-3 :1868
+```
+
+| 函数(file:line) | 输入 | 输出/副作用 | 由谁调用 |
+|---|---|---|---|
+| find_slot (:907) | ubatch, cont | 返回 `slot_info{s0,s1,strm[],idxs[][]}`；const，不改 cells；失败返回空 `{}` | prepare :778 |
+| apply_ubatch (:1106) | sinfo, ubatch | 写 cells 的 pos/seq/ext；无返回值；覆盖前 `rm` 旧 cell (:1137) | prepare :801（预演后回滚）、apply :2546（正式） |
+| set_input_k_idxs (:1449) | dst, ubatch, sinfo | host 填 `k_idxs[s*size+i] = strm[s]*kv_size + idxs[s][i]` (:1460) | build_attn |
+| cpy_k / cpy_v (:1291/:1326) | 当前 K/V, k_idxs | 返回 `ggml_set_rows` 节点，无 host 副作用 | build_attn :2349-2350 |
+| get_k / get_v (:1239/:1259) | il, n_kv, sinfo | 返回只读 `view_4d`，不拷贝 | build_attn :2356-2357 |
+| update (:826) | lctx, do_shift, sc_info | 执行 copy / K-shift，返回 updated(bool) | apply :2541 |
+| decode (:1680) | batch | 0 成功 / 1 slot 不足 / 2 aborted / -2 初始化失败 / -3 计算失败 | llama_decode :4057 |
+
+注意：当前源码没有 `llama_kv_cache_update` 这个 API，挂起的 shift/copy 走 `memory_update -> init_update -> kv->update`。
+
+#### 4.2 实例：2 条 sequence 共享一个 ubatch
+
+假设 unified cache（注意默认是 `kv_unified=false`）、kv_size=8、cache 初始为空，ubatch 含 3 个 token：seq0 的 pos 5/6、seq1 的 pos 3。
+
+- find_slot：单 stream 下找 3 个连续空 cell -> `s0=s1=0`，`idxs[0]={0,1,2}`
+- apply_ubatch：cell0 pos5 seq{0}、cell1 pos6 seq{0}、cell2 pos3 seq{1}
+- set_input_k_idxs（unified，strm=0）：`k_idxs=[0,1,2]`
+- get_k：`n_kv = min(8, max(256, PAD(3,256))) = 8`，返回 `[n_embd_head_k, n_head_kv, 8, 1]` 视图，只有 0..2 有效，其余由 kq_mask 屏蔽
+
+```
+cell idx:   0     1     2    3..7
+pos:        5     6     3     -
+seq:       {0}   {0}   {1}    -
+k_idxs:   [0, 1, 2]
+```
+
+非 unified 时 seq0/seq1 各占一个 stream，`k_idxs = [cell_a, 8+cell_b]`；而且 `split_equal` 要求各 seq 的 token 数相等，题设的 3 个 token 需拆成两个 ubatch 才能跑。
 
 #### 补充：ubatch 是什么？为什么能按 batch 算 QKV，更早的 token 怎么参与？
 

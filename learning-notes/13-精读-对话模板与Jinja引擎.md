@@ -44,7 +44,7 @@ Jinja2 是 Python 生态的模板语言，常见于 Flask/Django 网页渲染。
 |---|---|---|
 | `{{ 表达式 }}` | 把表达式的值转成字符串拼到输出 | `{{ message.role }}` 输出 `user` |
 | `{% 语句 %}` | 控制流（if/for/set/macro），不直接产出文本 | `{% if add_generation_prompt %}...{% endif %}` |
-| `|` 过滤器 | 把左侧值传给右侧函数处理 | `message.content | trim` 去首尾空白 |
+| `\|` 过滤器 | 把左侧值传给右侧函数处理 | `message.content \| trim` 去首尾空白 |
 | `.` / `[ ]` 访问 | 取对象属性或数组下标 | `message.role` / `messages[0]` |
 
 另外有两个常用约定：
@@ -166,6 +166,45 @@ return inputs.use_jinja ? apply_jinja(...)     // 走内置 Jinja 引擎
 ```
 
 入口在 `common/chat.cpp:2621`，二选一分支在 2624-2625 行。`use_jinja` 默认 `true`（`common/chat.h:195`），用 `--no-jinja` 关掉。
+
+从入口到最终字符串的调用链：
+
+```text
+common_chat_templates_apply                     chat.cpp:2621
+ ├─ use_jinja=false -> common_chat_templates_apply_legacy   :2556
+ └─ use_jinja=true  -> common_chat_templates_apply_jinja    :2422
+      ├─ 选模板 template_tool_use / template_default         :2426
+      ├─ render_message_to_json(msgs,caps)  def:419          :2430
+      ├─ workaround (system->user / null content)            :2463-2478
+      ├─ force_pure_content? -> direct_apply_impl            :2509
+      ├─ try_specialized_template                            :2519
+      └─ autoparser 生成 PEG 解析器                            :2525
+              ↓
+common_chat_template_direct_apply_impl           chat.cpp:831
+  ├─ 组装 inp{messages,bos/eos,enable_thinking,tools...}       :839-862
+  ├─ jinja::global_from_json(ctx,inp,mark_input)              :864
+  ├─ jinja::runtime.execute(tmpl.prog)  runtime.h:627          :868
+  │    └─ stmt->execute -> if/for/member_expression  runtime.cpp:449/470/798
+  ├─ gather_string_parts(results)  runtime.h:636               :869
+  └─ parts->as_string().str(); 去 BOS/EOS -> string            :871-880
+```
+
+| 函数 (file:line) | 输入 | 输出/副作用 | 调用者 |
+|---|---|---|---|
+| `common_chat_templates_apply` :2621 | templates + inputs | `common_chat_params` | CLI/server |
+| `apply_jinja` :2422 | 同上 | prompt + parser + format + caps | :2624 |
+| `render_message_to_json` :419 | msgs + caps | json messages 数组 | :2430 |
+| `direct_apply_impl` :831 | tmpl + generation_params | 渲染字符串 | :2509 等 |
+| `runtime::execute` runtime.h:627 | program + context | `value_array` | :868 |
+| `gather_string_parts` runtime.h:636 | value | `value_string` | :869 |
+
+**实例**（复用上面"渲染实例走查"的输入）：`render_message_to_json`（:448）输出
+
+```json
+[{"role":"system","content":"你是一个助手"},{"role":"user","content":"你好"}]
+```
+
+`global_from_json`（:864）把它注入 context：`messages` 是 `value_array`，元素为 `value_object{role:value_string("system"), content:value_string("你是一个助手")}`、`value_object{role:"user", content:"你好"}`；`add_generation_prompt` 是 `value_bool(true)`。`runtime.execute` 返回 `value_array`，`gather_string_parts` 拼成单串，最终得到上面手推的那段 chatml。
 
 ## 二、Jinja 引擎（common/jinja/）
 

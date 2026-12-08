@@ -1,6 +1,7 @@
 # 精读：Transformer 论文元素 vs llama.cpp 实现对照
 
 > 2026-08-17 修订：补充各对照点的数值例子（2×2 注意力、3 维 LayerNorm/RMSNorm 对比、d=2 RoPE、2 维 SwiGLU vs ReLU FFN、top-k 辨析）。
+> 2026-12-08 补强：§9 改 Mermaid、新增「论文元素 -> 函数 -> 小节」三列表与现代变体对照表
 > 学习目标：把《Attention Is All You Need》(Vaswani et al. 2017) 里的每个元素，在 llama.cpp 里找到对应实现，看清「什么没变 / 什么变了 / 为什么变」。
 > 日期：2026-08-15 | 前置：读过 `00` 主流程与 `01` 解码器构图。
 > 数学/思想前置（生疏先读再回）：本文的 RoPE 用 `00b/A1`（欧拉/二维旋转）、梯度消失/Pre-LN 用 `00b/A2`（链式法则）、「自回归=条件概率乘积」用 `00` 的 §1.5；位置编码必要性、训练 vs 推理视角暂无独立预备笔记，正文中现讲。
@@ -208,20 +209,71 @@ ReLU FFN 路径（同输入、W1 产生与 gate 相同的预激活 `[-1, 3]`、W
 
 ## 9. 一张图总结「变与不变」
 
-```
-论文元素                 llama.cpp                    变化
-──────────────────────────────────────────────────────────────
-多头注意力 softmax(QK^T/√d)V ── build_attn_mha        ✓ 公式没变
-  └─ 每头独立KV             ── GQA 共享KV             ▪ 优化
-Add & Norm (Post-LN)       ── Pre-LN + RMSNorm       ▲ 顺序/类型
-正弦位置编码(加嵌入)        ── RoPE(旋转Q/K)           ▲ 编码方式
-FFN = ReLU 两层线性        ── FFN = SwiGLU           ▲ 激活
-softmax 输出               ── lm_head + 采样器softmax ▪ 位置
-Encoder+Decoder+cross-attn ── Decoder-only           ▲ 砍掉 encoder
-(无)                      ── KV cache/flash/GQA/量化  + 推理优化
+```mermaid
+flowchart LR
+    subgraph P["论文（Attention Is All You Need）"]
+        P1["多头注意力<br/>softmax(QK^T/sqrt(d))V"]
+        P2["Add & Norm<br/>Post-LN"]
+        P3["正弦位置编码<br/>加到 embedding"]
+        P4["FFN = ReLU 两层线性"]
+        P5["输出线性 + softmax"]
+        P6["Encoder + Decoder<br/>+ cross-attention"]
+    end
+    subgraph I["llama.cpp"]
+        I1["build_attn_mha<br/>公式不变"]
+        I2["Pre-LN + RMSNorm"]
+        I3["RoPE 旋转 Q/K"]
+        I4["SwiGLU FFN"]
+        I5["lm_head -> logits<br/>采样器里 softmax"]
+        I6["Decoder-only"]
+        I7["KV cache / Flash / GQA / 量化"]
+    end
+    P1 --> I1
+    P2 --> I2
+    P3 --> I3
+    P4 --> I4
+    P5 --> I5
+    P6 --> I6
+    I1 -.-> I7
 ```
 
 ✓ = 原样保留　▲ = 改了但理念同源　▪ = 工程优化　+ = 新增
+
+### 9.1 论文元素 -> 函数 -> 本系列小节
+
+| 论文元素 | llama.cpp 对应（file:line） | 本系列小节 |
+|---|---|---|
+| Scaled dot-product attention | `llm_graph_context::build_attn_mha`（`src/llama-graph.cpp:2066`） | `02` 全文 |
+| 多头拆分 / concat / W_o | `build_qkv`（`src/llama-graph.cpp:1190`）、`build_lora_mm(wo)`（`:2264`） | `01` §3 |
+| 因果掩码 + padding mask | `llama_kv_cache::set_input_kq_mask`（`src/llama-kv-cache.cpp:1715`） | `02` §因果掩码 |
+| Add & Norm（Post-LN） | `build_norm`（`src/llama-graph.cpp:1154`），类型 `LLM_NORM_RMS` | `01` §4、`15` 附录 A |
+| 正弦位置编码 | `ggml_rope_ext`（`src/models/llama.cpp:146/152`） | `01b` 全文、`15` 附录 B |
+| FFN = Linear-ReLU-Linear | `build_ffn`（`src/llama-graph.cpp:1267`），`LLM_FFN_SILU`/`SWIGLU` | `01` §5 |
+| Token embedding | `build_inp_embd(model.tok_embd)`（`src/models/llama.cpp:108`） | `01` §2、`11` |
+| 输出线性 + softmax | `lm_head`（`src/models/llama.cpp:239`）+ `llama_sampler_softmax_impl`（`src/llama-sampler.cpp:289`） | `05` §7 |
+| Weight tying | `output` 权重缺省复用 `tok_embd`（`08b §3`） | `08b` |
+| Encoder / cross-attention | 无（decoder-only） | `15` §8 |
+| （论文无）KV cache | `llama_kv_cache`（`src/llama-kv-cache.cpp`） | `04`、`04b` |
+| （论文无）Flash-Attention | `ggml_flash_attn_ext`（`src/llama-graph.cpp:2106`） | `02` §在线 softmax |
+| （论文无）采样策略 | `llama_sampler_chain`（`src/llama-sampler.cpp`） | `05`、`14` |
+
+读这张表的方式：论文给的是**数学定义**，llama.cpp 给的是**图节点 + 内核**。同一行左边到右边不是「翻译」，而是「在推理约束下重新选型」——例如 softmax 从输出层搬到采样器，是因为推理要的是「下一个 token 的分布」而不是「整段输出的归一化」。
+
+### 9.2 现代变体对照（论文之后发生了什么）
+
+| 变体 | 改了什么 | llama.cpp 对应 | 笔记 |
+|---|---|---|---|
+| MHA | 论文原版：每头独立 K/V | `n_head_kv == n_head` | `02` |
+| MQA | 所有 query 头共享 1 组 K/V | `n_head_kv == 1` | `02` §GQA |
+| GQA | 每 `r = n_head/n_head_kv` 个 query 头共享一组 K/V | 隐式广播 `i02 = i12 / r2`（`ggml-cpu.c:1176`） | `02` §GQA、`04` §3 |
+| MLA | K/V 压成低秩 latent，再解压 | `v_mla`/`llama_kv_cache_dsa` | `04b` §3.3、`02` §关键细节 6 |
+| MoE | FFN 换成 top-k 专家 | `build_moe_ffn`（`src/llama-graph.cpp:1454`） | `03` |
+| SWA | 只看最近 W 个 token | `set_input_kq_mask` 的窗口分支、`llama_kv_cache_iswa` | `02`、`04b` §3.2 |
+| 线性注意力 / RNN | 固定大小状态替代 KV | `llama_memory_recurrent` | `04b` §3.5 |
+| 长上下文外推 | RoPE 频率缩放 / YaRN | `ggml_rope_ext` 的 `ext_factor`/`beta_fast/slow` | `01b` |
+| 多 token 预测 | 一次预测多个位置 | MTP/EAGLE 投机解码 | `19` |
+
+一句话：**论文的骨架（attention + FFN + 残差 + 归一化）没变，变的是「K/V 怎么存、位置怎么编码、FFN 怎么稀疏、输出怎么采」。** 这四件事恰好就是本系列 02/03/04/05/14 五篇的主题。
 
 ---
 

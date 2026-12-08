@@ -2,7 +2,9 @@
 
 > 日期：2026-08-13 | 核心文件：`src/llama-grammar.cpp`（1510 行）+ `common/peg-parser.cpp`（2256 行）/`common/peg-parser.h`（536 行）
 > 2026-08-17 修订：扩充为初学者详细版（文法入门+栈演进手算）
+> 2026-12-08 补强：§3.2.1 JSON schema -> GBNF 实例、§三 grammar 在采样链的精确挂载与 lazy grammar 衔接
 > 前置：读过 `05`（grammar 是采样链的一节）。文档：`docs/development/parsing.md`（288 行）、`docs/autoparser.md`。
+> 衔接：采样链位置见 `05 §4.3`；自动触发与工具解析见 `13b`；`json_schema` 的 HTTP 入口见 `12b`。
 > 作用：让模型输出强制符合某语法（JSON schema、代码、固定格式），是 llama.cpp 结构化输出的基础。
 
 ## 0. 问题：LLM 会输出"不合法 JSON"
@@ -109,6 +111,52 @@ ws     ::= [ \t\n]*                                # 可选空白
 | `rule_name` | 规则引用 | `value` |
 | `<[123]>` | 按 token id 匹配（少用） | `<[42]>` |
 
+### 3.2.1 JSON schema 自动转 GBNF（server 的 `json_schema` 参数）
+
+手写 GBNF 容易漏转义和分支，实际使用中更常见的是给一个 JSON schema，让转换器生成。入口是 `json_schema_to_grammar`（`common/json-schema-to-grammar.cpp:1158`），server 的 `json_schema` 请求字段会经 `tools/server/server-schema.cpp:256`、chat 模板路径经 `common/chat.cpp:2614` 调它；CLI 的 `--grammar-json` 在 `common/arg.cpp:1896-1915`。
+
+用命令行脚本跑一个真实例子（`examples/json_schema_to_grammar.py`）：
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "name": {"type": "string"},
+    "age":  {"type": "integer", "minimum": 0}
+  },
+  "required": ["name", "age"],
+  "additionalProperties": false
+}
+```
+
+```gbnf
+age ::= ([0] | [1-9] [0-9]{0,15})
+age-kv ::= "\"age\"" space ":" space age
+char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+name-kv ::= "\"name\"" space ":" space string
+root ::= "{" space name-kv "," space age-kv space "}"
+space ::= | " " | "\n"{1,2} [ \t]{0,20}
+string ::= "\"" char* "\""
+```
+
+逐条对照：
+
+| schema 特征 | 生成的 GBNF | 为什么这么写 |
+|---|---|---|
+| `type: object` + 两个 required 属性 | `root ::= "{" space name-kv "," space age-kv space "}"` | required 属性被**固定顺序、不可省略**地拼进序列；`additionalProperties:false` 让它不能再出现别的 key |
+| 属性 `name` | `name-kv ::= "\"name\"" space ":" space string` | key 字面量 + 冒号 + 值规则；`\"` 是 GBNF 字符串里的转义引号 |
+| 属性名顺序 | `name` 在前、`age` 在后 | 生成器按 schema 属性声明顺序（可用 `--prop-order` 调整）；required 优先于 optional |
+| `type: string` | `char` 规则：排除引号/反斜杠/控制字符，再允许合法转义序列 | 保证输出是合法 JSON 字符串 |
+| `type: integer, minimum: 0` | `age ::= ([0] \| [1-9] [0-9]{0,15})` | 最小值把负数分支删掉；`[1-9][0-9]{0,15}` 允许最多 16 位正整数（上限为 int64 安全范围） |
+| 任意空白 | `space` 规则（见上方，含空分支、单个空格、换行+缩进） | 允许 `{"a":1}` 也允许带缩进的多行输出 |
+
+两个重要细节：
+
+1. **`space` 规则在每个 token 间隙都出现**：这是为了让模型可以自由输出美化后的 JSON（换行、缩进），同时语法上仍然合法。手写 GBNF 常忘这一点，导致约束过死、模型输出质量下降。
+2. **schema 的 `$ref`/`oneOf`/`format` 等复杂特性**：内置转换器只支持子集；带外部 `$ref` 的 schema 需先用 `examples/json_schema_to_grammar.py` 离线展开，再以 `--grammar-file` 交给 server（`common/arg.cpp:1901`）。
+
+生成出来的就是普通 GBNF，后续走同一套 `llama_grammar_parser::parse` -> 栈式 VM -> 约束采样，没有特殊路径。
+
 ### 3.3 解析过程（`llama_grammar_parser`）
 
 GBNF 文本由 `llama_grammar_parser::parse(src)`（`llama-grammar.cpp:744`）解析。它是递归下降，共有四层：
@@ -161,7 +209,7 @@ parse                    <- 文本层：逐行切规则（:744）
 2. **只有 `parse_alternates` 创建 `rule` 向量**（`:449`），`parse_sequence` 只是拿到引用往里写。分组递归回 `parse_alternates` 会再建一个**新的**局部向量，即 3.3.1 节说的"内层/外层"。
 3. **`is_nested` 是上下文标记**：`parse_rule` 传 `false`，分组传 `true`，一路传给 `parse_space`，决定换行算不算空白（组内允许换行，顶层换行是规则结束）。
 
-`parse_sequence` 的 `while` 遇到不认识的字符就 `break`（`:696-697`），所以它返回时 `pos` 停在：
+`parse_sequence` 的 `while` 遇到不认识的字符就 `break`（`:709-710`），所以它返回时 `pos` 停在：
 
 | 停在哪 | 含义 | 由谁接着处理 |
 |---|---|---|
@@ -280,8 +328,8 @@ rules[1] = [ CHAR 'b', ALT, CHAR 'c', END ]       // root_1，即分组体
 `rule_name` 的唯一来源就是 `parse_rule` 开头的 LHS：
 
 ```cpp
-const char * name_end = parse_name(src);        // :713，从规则定义行开头读名字
-const std::string name(src, name_len);          // :717，如 "root"
+const char * name_end = parse_name(src);        // :717，从规则定义行开头读名字
+const std::string name(src, name_len);          // :721，如 "root"
 pos = parse_alternates(pos, name, rule_id, false);
 ```
 
@@ -340,7 +388,7 @@ rules[2] = [ CHAR 'b', ALT, CHAR 'c', END ]     // root_2
 
 内层是 `root_2`，不是 `root_1_1` 也不是 `root_2_1`。后缀只保证唯一，不表达嵌套深度或父子关系（所以名字适合调试定位，不适合当结构信息用）。
 
-**名字的实际用途**：`rules` 表、`RULE_REF`、运行期只认 id，名字只存在于 `symbol_ids` 里，用于（1）占唯一 key、让 id 单调递增；（2）`parse()` 校验未定义引用时反查名字报错（`:754-759`）；（3）`print()` 调试输出时把 map 反过来按 id 显示名字。由于用户手写规则名和前向引用也占用 id，后缀数值不必然等于"第几个合成分组"。命名也不保证与用户手写名字绝对不撞（理论上用户写一条恰叫 `root_1` 的规则且解析顺序凑上时，`operator[]` 会覆盖同名 key），属于边角情况。
+**名字的实际用途**：`rules` 表、`RULE_REF`、运行期只认 id，名字只存在于 `symbol_ids` 里，用于（1）占唯一 key、让 id 单调递增；（2）`parse()` 校验未定义引用时反查名字报错（`:760-763`）；（3）`print()` 调试输出时把 map 反过来按 id 显示名字。由于用户手写规则名和前向引用也占用 id，后缀数值不必然等于"第几个合成分组"。命名也不保证与用户手写名字绝对不撞（理论上用户写一条恰叫 `root_1` 的规则且解析顺序凑上时，`operator[]` 会覆盖同名 key），属于边角情况。
 
 **内层 / 外层不是嵌套内存**
 
@@ -363,7 +411,7 @@ parse_sequence(外层向量)
 
 **为什么设计成扁平表 + 引用**
 
-1. **运行期需要随机跳转**：`advance_stack` 遇到 `RULE_REF` 就把目标规则首元素压栈（`:907-933`），`END`/`ALT` 出栈回溯；指针数组最直接。
+1. **运行期需要随机跳转**：`advance_stack` 遇到 `RULE_REF` 就把目标规则首元素压栈（`:946-973`），`END`/`ALT` 出栈回溯；指针数组最直接。
 2. **量词改写只需区间操作**：`handle_repetitions` 直接切片/复制/插入 `rule` 向量（`prev_rule(rule.begin()+last_sym_start, rule.end())`、`insert`），无需重建 AST。
 3. **前向引用天然支持**：`get_symbol_id` 先发 id，规则体可以晚到；`RULE_REF` 只存整数，不存指针，定义顺序无关（左递归仍会被 `llama_grammar_init_impl` 拒绝）。
 4. **值语义**：元素是 POD，向量拷贝即元素复制，没有所有权/递归释放问题。
@@ -373,7 +421,7 @@ parse_sequence(外层向量)
 
 这三个小函数容易被一眼带过,但它们的边界行为决定了整条解析链的安全性。
 
-#### parse_space（:125）
+#### parse_space（:129）
 
 ```cpp
 static const char * parse_space(const char * src, bool newline_ok) {
@@ -394,10 +442,10 @@ static const char * parse_space(const char * src, bool newline_ok) {
 
 - **`src` 不会被修改**。形参 `src` 是 `const char *`,函数里只复制了一份 `pos` 在移动;调用方需要用返回值回写,如 `pos = parse_space(pos + 1, is_nested)`。
 - **返回值是"下一个有意义字符的位置"**,不一定是从空白开始跳过的终点。如果 `src` 一开始就指向非空白字符,返回值就等于 `src`,什么也不跳。
-- **`newline_ok` 参数解决换行的二义性**。换行在某些位置是普通空白(规则体内),在另一些位置是规则结束符(规则名和 `::=` 之间)。调用方按当前上下文决定是否允许吃换行:如 `parse_rule` 的 `:675` 用 `parse_space(name_end, false)` 限制规则名后不允许换行,而 `:678` 的 `parse_space(pos + 3, true)` 允许 `::=` 后跟换行。
+- **`newline_ok` 参数解决换行的二义性**。换行在某些位置是普通空白(规则体内),在另一些位置是规则结束符(规则名和 `::=` 之间)。调用方按当前上下文决定是否允许吃换行:如 `parse_rule` 的 `:718` 用 `parse_space(name_end, false)` 限制规则名后不允许换行,而 `:730` 的 `parse_space(pos + 3, true)` 允许 `::=` 后跟换行。
 - **注释只消费到行尾,不含换行本身**。`#` 分支的内部 while 停在 `\r`/`\n`/`\0` 之前,换行交给外层 `while` 按 `newline_ok` 决定是否吃。这样设计让"注释+换行"的组合在 `newline_ok=false` 时也能正确停在换行处。
 
-#### get_symbol_id（:420）
+#### get_symbol_id（:423）
 
 ```cpp
 uint32_t llama_grammar_parser::get_symbol_id(const char * src, size_t len) {
@@ -418,7 +466,7 @@ uint32_t llama_grammar_parser::get_symbol_id(const char * src, size_t len) {
 
 因为两种情况下 `result.first->second` 的行为一致:都返回该规则名当前的 ID。一行代码同时处理"新建"和"查询",是 `emplace` 语义的典型用法。
 
-#### parse_rule 里 `::=` 的越界安全性（:680）
+#### parse_rule 里 `::=` 的越界安全性（:723）
 
 ```cpp
 if (!(pos[0] == ':' && pos[1] == ':' && pos[2] == '=')) {
@@ -578,7 +626,7 @@ n_prev_rules *= total_rules;
 
 `min_times == 0` 时走 `rule.resize(last_sym_start)`（`:509`），把外层 rule 中已经写好的 `S` 整段删掉，接着生成辅助规则并只在末尾 push 一个 `RULE_REF`。所以外层序列里**没有 `S` 本体，只有一个引用**。
 
-但"一开始就命中辅助规则"要说得更准确：运行期 `advance_stack` 遇到 `RULE_REF` 会把辅助规则的各分支压栈展开（`:907-933`），栈顶最先求值的**仍然是 `S` 本体**，只是存放位置从外层搬进了辅助规则：
+但"一开始就命中辅助规则"要说得更准确：运行期 `advance_stack` 遇到 `RULE_REF` 会把辅助规则的各分支压栈展开（`:946-973`），栈顶最先求值的**仍然是 `S` 本体**，只是存放位置从外层搬进了辅助规则：
 
 ```
 外层:      ... RULE_REF S'
@@ -670,7 +718,7 @@ if (n_prev_rules * total_rules >= MAX_REPETITION_THRESHOLD) {
 
 `MAX_REPETITION_THRESHOLD` 定义在 `:13`,值为 2000。这是 `#define` 不是运行时配置,说明作者认为这个值不需要频繁调。2000 能覆盖常见结构化输出场景（如 64 位 hex string 的 `{1,64}`）,又不至于单条规则吃光内存。
 
-**防线 2:入口处的硬限制（:662）**
+**防线 2:入口处的硬限制（:705）**
 
 ```cpp
 if (min_times > MAX_REPETITION_THRESHOLD || (has_max && max_times > MAX_REPETITION_THRESHOLD)) {
@@ -688,13 +736,106 @@ if (min_times > MAX_REPETITION_THRESHOLD || (has_max && max_times > MAX_REPETITI
 
 这一节是关键。理解了栈怎么演进，就理解了"约束采样"的全部魔法。我们会用一个极小文法，从初始栈开始，一步步手推整个生命周期：初始化 -> 接受 `"3"` -> 栈分裂 -> 接受 `"."` -> 栈收敛 -> 接受 `"1"` -> 栈再次分裂 -> 到达终止态。
 
+### 4.0 总览：初始化与运行期调用链
+
+在逐轮手推之前，先固定宏观调用关系。`advance_stack`（`llama-grammar.cpp:910`）是 `static` 内部函数，头文件里搜不到，负责把"栈顶是规则引用/分支"的栈展开成"栈顶是终结符"的若干条栈；初始化、候选过滤、接受 token 三个时刻都会调它。
+
+#### 4.0.1 初始化链
+
+```text
+common_sampler_init                      common/sampling.cpp:187
+ └─ llama_sampler_init_grammar(_lazy...)  llama-sampler.cpp:2591/2598/2609
+     └─ llama_sampler_init_grammar_impl   :2532
+         └─ llama_grammar_init_impl(str)  llama-grammar.cpp:1252
+             ├─ parser.parse(grammar_str) :1265   # 填 rules + symbol_ids
+             ├─ 检查 grammar_root 符号    :1271
+             ├─ parser.c_rules()          :1276   # 规则元素指针数组
+             ├─ 复制 vec_rules + 左递归检测 :1283-1304
+             └─ root 的每个 | 分支:
+                  首元素入栈 -> advance_stack :1306-1326
+```
+
+`llama_grammar_init_impl` 有两个重载：
+
+| 重载 | 参数 | 返回/副作用 |
+|---|---|---|
+| `:1183` `(vocab, rules[], n_rules, start_rule_index)` | `rules[i]` 是以 `END` 结尾的元素数组；`start_rule_index` 是起始规则（root）的 id | 返回 `llama_grammar*`（调用者持有）；左递归时返回 `nullptr` |
+| `:1252` `(vocab, grammar_str, grammar_root, lazy, trigger_patterns, num, trigger_tokens, num)` | `grammar_str` GBNF 文本；`grammar_root` 起始符号名；`lazy` 延迟约束；`trigger_*` 触发条件 | 同上；解析失败/缺 root/左递归返回 `nullptr` |
+
+两个重载**没有互相调用**，`:1283-1326` 的建栈逻辑复制了两份；实际采样器走字符串重载，`:1183` 主要给测试/直接构造用。
+
+初始化各函数的参数含义：
+
+| 函数 | 参数 | 作用 / 返回 |
+|---|---|---|
+| `common_sampler_init` :187 | `model`、`params` | 构造采样器链；`params.grammar` 非空时创建 grammar sampler |
+| `llama_sampler_init_grammar` :2591 | `vocab`、`grammar_str`、`grammar_root="root"` | 返回 sampler；解析失败后由调用方报错 |
+| `llama_sampler_init_grammar_impl` :2532 | 同上 + `lazy`、`trigger_patterns/num`、`trigger_tokens/num` | 存 `grammar_str/root` 到 sampler ctx，内部调 `init_impl` |
+| `parser.parse` :744 | 整段 GBNF 文本 | `bool`；失败清空 `rules` |
+| `parser.c_rules()` | 无 | 返回指向 `parser.rules` 元素的指针数组，供 init 复制 |
+| `llama_grammar_detect_left_recursion` :1012 | 规则表 + `visited/in_progress/may_be_empty` 三个标记数组 | `bool`；发现左递归即拒绝该文法 |
+| `llama_grammar_advance_stack` :910 | `rules` 规则表、`stack` 一条栈、`new_stacks` **输出参数** | 无返回值；可能向 `new_stacks` 追加多条栈（去重） |
+
+三个不变量：
+
+1. **栈顶是 `back()`**，指针指向 `grammar.rules[rule_id][i]`；
+2. 因为栈里存指针，`init_impl` 末尾必须 `std::move(vec_rules)` 而不是拷贝（`:1235-1237` 有注释）；`llama_grammar_clone_impl`（`:1366`）也要把栈指针重定向到新 rules；
+3. `lazy` 只把 `awaiting_trigger` 置真（`:1350`），初始栈照常构建。
+
+#### 4.0.2 运行期链
+
+```text
+common_sampler_sample                          common/sampling.cpp:540
+ ├─ llama_sampler_apply(rbudget, &cur_p)        # reasoning budget
+ ├─ grammar_first && 应启用:
+ │    llama_sampler_apply(grmr, &cur_p)         # 先过滤
+ │      -> llama_sampler_grammar_apply :2448
+ │         -> llama_grammar_apply_impl :1396
+ │            -> reject_candidates :993
+ │               -> reject_candidates_for_stack :1110
+ │                  -> 栈推进后 advance_stack :1171
+ ├─ llama_sampler_apply(chain, &cur_p)          # 正常采样
+ ├─ 否则：先采样，再用单 token 对 grmr apply 校验；不合法则重采样
+ └─ common_sampler_accept :444
+      -> llama_sampler_accept(chain/token) :368
+         -> grammar accept :2441
+            -> llama_grammar_accept_impl :1439
+               ├─ lazy 触发逻辑 :1444-1484
+               ├─ EOG 检查 :1486-1493
+               └─ llama_grammar_accept_token :1513
+                    ├─ 栈顶 TOKEN/TOKEN_NOT: match_token -> advance_stack :1534
+                    └─ 其它: 逐码点 accept_chr :1073 -> advance_stack :1095
+```
+
+运行期各函数的参数含义：
+
+| 函数 | 参数 | 作用 / 返回 |
+|---|---|---|
+| `llama_sampler_apply` :378 | `smpl`、`cur_p`（`llama_token_data_array*` 候选 token 数组） | 原地修改 `cur_p->data[i].logit`；无返回 |
+| `llama_grammar_apply_impl` :1396 | `grammar`（提供 rules/stacks/partial_utf8）、`cur_p` | 把不合法候选的 logit 置 `-INFINITY`；不移除元素 |
+| `llama_grammar_reject_candidates` :993 | `rules`、`stacks`、`candidates` | 返回 rejects；各栈的 rejects **链式相交**：只有被所有栈都拒绝的候选最终被屏蔽，即"至少一条栈能接受" |
+| `reject_candidates_for_stack` :1110 | `rules`、`stack`（一条栈）、`candidates`（当前位置） | 返回该栈下无法继续的候选；内部对每候选推进 `code_points`，换下一批栈后递归 |
+| `llama_sampler_accept` :368 | `smpl`、`token` | 通知采样器；无返回 |
+| `llama_grammar_accept_impl` :1439 | `grammar&`、`token` | 原地更新 `grammar.stacks`、触发状态；空栈时抛异常 |
+| `llama_grammar_accept_token` :1513 | `grammar&`、`token`、`piece`（`token_to_piece` 文本） | 更新 stacks 与 `partial_utf8`；结果为空抛异常 |
+| `llama_grammar_accept_chr` :1073 | `grammar`、`stack`、`chr`（一个码点）、`new_stacks`（输出） | 匹配则把新栈追加到 `new_stacks` |
+
+`llama_grammar_candidate` 的四个字段（`llama-grammar.h:57`）解释了候选过滤的参数：
+
+- `index`：该候选项在 `cur_p->data` 中的下标，最终按它屏蔽 logit；
+- `code_points`：指向解码后剩余码点的指针，`*code_points == 0` 表示已走完整个 token；
+- `partial_utf8`：上一个 token 留下的不完整 UTF-8 序列状态；
+- `id`：token id，栈顶是 `TOKEN`/`TOKEN_NOT` 时直接比它。
+
+`accept_chr` 的 `new_stacks` 和 `advance_stack` 的 `new_stacks` 一样是**输出参数**：函数本身不返回栈，而是把"存活/展开后的栈"追加进去，调用方负责合并、去重、替换旧 `grammar.stacks`。
+
 ### 4.1 栈是什么：数据结构层面
 
-`llama_grammar`（`llama-grammar.h:126`）持有 `stacks`（`vector<vector<const llama_grammar_element *>>`）。每个 **stack** 是一个指针列表，记录"当前正在匹配的规则位置"。多个 stack 表示"语法当前可能处于多个状态"（CFG 允许歧义，所有可能的状态都要保留）。
+`llama_grammar`（`llama-grammar.h:126`，`stacks` 成员在 `:134`）持有 `stacks`（`vector<vector<const llama_grammar_element *>>`）。每个 **stack** 是一个指针列表，记录"当前正在匹配的规则位置"。多个 stack 表示"语法当前可能处于多个状态"（CFG 允许歧义，所有可能的状态都要保留）。
 
 为什么用指针？因为规则存在 `rules` 这个大 `vector<vector<llama_grammar_element>>` 里，栈元素是指向 `rules[rule_id][i]` 的 `const llama_grammar_element *`，省得拷贝。
 
-关键理解：**指针指向的是 `rules` 数组中的某个元素**，不是栈自己分配的内存。`rules` 在 `init_impl`（`:1134`-`:1140`）里拷贝一份存进 `llama_grammar`，之后地址固定，栈指针在整条生命期内都有效。
+关键理解：**指针指向的是 `rules` 数组中的某个元素**，不是栈自己分配的内存。`rules` 在 `init_impl`（`:1190`-`:1197`）里拷贝一份存进 `llama_grammar`，之后地址固定，栈指针在整条生命期内都有效。
 
 ### 4.2 极小文法与规则元素布局
 
@@ -708,7 +849,7 @@ digit  ::= [0-9]
 
 合法输出如 `3.14`、`00.99`；非法如 `3.`、`.5`、`3.14.15`。
 
-`parse` 后，`+` 被 `handle_repetitions`（`:462`）改写成右递归。根据 `:478`-`:483` 的注释，`S+` 变成 `S S'`，`S' ::= S S' | <空>`。所以 number 规则展开后大致是：
+`parse` 后，`+` 被 `handle_repetitions`（`:472`）改写成右递归。根据 `:488`-`:493` 的注释，`S+` 变成 `S S'`，`S' ::= S S' | <空>`。所以 number 规则展开后大致是：
 
 ```
 number ::= digit number_rec1 "." digit number_rec2
@@ -751,19 +892,19 @@ rules[4] (number_rec2):
   [3] {END, 0}          t3 -> 第2分支：<空>
 ```
 
-**重要细节**：`CHAR_RNG_UPPER`（r1）不是独立栈元素，而是 r0 的"附属"。`match_char`（`:758`）遇到 r0 时会检查 r0[1] 是否是 `CHAR_RNG_UPPER`，是就读 `r0.value <= chr <= r1.value` 做范围匹配，然后 `pos` 跳到 r2（`END`）。所以 r0 和 r1 在栈逻辑上是一个整体。
+**重要细节**：`CHAR_RNG_UPPER`（r1）不是独立栈元素，而是 r0 的"附属"。`match_char`（`:815`）遇到 r0 时会检查 r0[1] 是否是 `CHAR_RNG_UPPER`，是就读 `r0.value <= chr <= r1.value` 做范围匹配，然后 `pos` 跳到 r2（`END`）。所以 r0 和 r1 在栈逻辑上是一个整体。
 
 ### 4.3 初始栈：advance_stack 逐轮展开
 
-`llama_grammar_init_impl`（`:1126`）建初始栈。过程（`:1156`-`:1176`）：
+`llama_grammar_init_impl`（`:1183`，数组重载；字符串重载 `:1252` 建栈逻辑相同，采样器实际走字符串版）建初始栈。过程（`:1213`-`:1233`）：
 1. 取起始规则 `root` 的第一个分支（p0）
 2. 把 p0 压进空栈：`stack = [p0]`
-3. 调 `llama_grammar_advance_stack`（`:853`）展开
+3. 调 `llama_grammar_advance_stack`（`:910`）展开
 
-advance_stack 是一个 **todo 队列 + seen 去重**的循环（`:870`-`:934`）。逐轮追踪：
+advance_stack 是一个 **todo 队列 + seen 去重**的循环（`:914`-`:990`）。逐轮追踪：
 
 **第 1 轮**：todo 里有 `[p0]`。弹出，`p0->type == RULE_REF`。
-- 按 `:889`-`:916` 逻辑：rule_id = 0（root）引用的是 rules[1]（number），subpos 指向 q0
+- 按 `:946`-`:973` 逻辑：rule_id = 0（root）引用的是 rules[1]（number），subpos 指向 q0
 - 构造新栈：去掉 p0，看 p0 后面有没有东西（p1 是 END，`is_end_of_sequence(p1)` 为 true，所以不加 `pos+1`）
 - q0 非空，把 q0 压入新栈：`[q0]`
 - 把 `[q0]` 压回 todo
@@ -778,7 +919,7 @@ advance_stack 是一个 **todo 队列 + seen 去重**的循环（`:870`-`:934`�
 - **todo 现在 = { [q1, r0] }**
 
 **第 3 轮**：弹出 `[q1, r0]`。栈顶 r0 的 type 是 `CHAR`。
-- 按 `:917`-`:926`：这是终结符，直接把这条栈加入 `new_stacks`
+- 按 `:974`-`:983`：这是终结符，直接把这条栈加入 `new_stacks`
 - **todo 空，循环结束**
 
 最终 `new_stacks` 只有一条栈：`[q1, r0]`。用名字标注：
@@ -795,53 +936,53 @@ advance_stack 是一个 **todo 队列 + seen 去重**的循环（`:870`-`:934`�
 
 ### 4.4 候选 token 集合怎么算
 
-初始状态下只有一个栈，栈顶是 r0（`CHAR '0'-'9'`）。`apply_impl`（`:1339`）调 `reject_candidates`（`:936`）对每个栈跑 `reject_candidates_for_stack`（`:1053`）：
+初始状态下只有一个栈，栈顶是 r0（`CHAR '0'-'9'`）。`apply_impl`（`:1396`）调 `reject_candidates`（`:993`）对每个栈跑 `reject_candidates_for_stack`（`:1110`）：
 
 对每个候选 token：
-1. `:1099`：取 token 的第一个 code point `*tok.code_points`
+1. `:1156`：取 token 的第一个 code point `*tok.code_points`
 2. `match_char(r0, first_code_point)`：检查 `'0' <= chr <= '9'`
-3. 不匹配 -> 加入 rejects（`:1102`），后续 logit 设为 `-INFINITY`
+3. 不匹配 -> 加入 rejects（`:1158`），后续 logit 设为 `-INFINITY`
 4. 匹配 -> 不加入 rejects，保留为候选
 
 所以首字符只允许 `0`-`9`。token `"3"` 被允许，token `"."` 被屏蔽，token `"\n"` 被屏蔽。多字节 token 比如 `"3.1"`（如果词表里有这个单 token）会被**部分接受**（见 5.2-5.3）：r0 匹配 '3' 后栈推进到 `[q1]`，advance_stack 展开 q1 产生两条候选栈，一条期待 digit，一条期待 '.'。token 剩余的 '.' 能被后者接受，继续推进……最终如果某条路径能把 token 所有字节走完，这个 token 就保留。
 
 ### 4.5 接受 token `"3"`：accept_chr 逐指针追踪
 
-采样器选中 token `"3"`（字符 `'3'`）。`llama_grammar_accept_token`（`:1456`）把它喂给栈，最终调 `llama_grammar_accept_chr`（`:1016`）。
+采样器选中 token `"3"`（字符 `'3'`）。`llama_grammar_accept_token`（`:1513`）把它喂给栈，最终调 `llama_grammar_accept_chr`（`:1073`）。
 
-初始栈是 `[r0, q1]`。逐行追踪 `accept_chr`（`:1016`-`:1040`）：
+初始栈是 `[r0, q1]`。逐行追踪 `accept_chr`（`:1073`-`:1097`）：
 
 ```cpp
-// :1025
+// :1082
 const llama_grammar_element * pos = stack.back();  // pos = r0（CHAR '0'-'9'）
 
-// :1032
+// :1089
 auto match = llama_grammar_match_char(pos, chr='3');
 ```
 
-`match_char`（`:758`）内部：
-- `:762`：`is_positive_char = true`（CHAR 是正向）
-- `:767`：检查 `pos[1].type`，r1 是 `CHAR_RNG_UPPER`，所以走范围分支
-- `:769`：`pos->value('0') <= '3' && '3' <= pos[1].value('9')` -> true，`found = true`
+`match_char`（`:815`）内部：
+- `:819`：`is_positive_char = true`（CHAR 是正向）
+- `:824`：检查 `pos[1].type`，r1 是 `CHAR_RNG_UPPER`，所以走范围分支
+- `:826`：`pos->value('0') <= '3' && '3' <= pos[1].value('9')` -> true，`found = true`
 - `pos += 2`，现在 pos 指向 r2（END）
-- `:782`：返回 `{true, r2}`（匹配成功，match.second 指向 r2 = END）
+- `:839`：返回 `{true, r2}`（匹配成功，match.second 指向 r2 = END）
 
 回到 `accept_chr`：
 ```cpp
-// :1033
+// :1090
 if (match.first) {  // true
-    // :1034 构造新栈：去掉栈顶 r0
+    // :1091 构造新栈：去掉栈顶 r0
     llama_grammar_stack new_stack(stack.begin(), stack.end() - 1);
     // new_stack = [q1]
 
-    // :1035 检查 match.second 是否是序列结束
+    // :1092 检查 match.second 是否是序列结束
     if (!llama_grammar_is_end_of_sequence(match.second)) {
         // match.second = r2, type=END, is_end_of_sequence 返回 true
         // 所以这个分支不走，不加东西回去
     }
     // new_stack 仍然是 [q1]
 
-    // :1038 调 advance_stack 展开
+    // :1095 调 advance_stack 展开
     llama_grammar_advance_stack(grammar.rules, new_stack, new_stacks);
 }
 ```
@@ -891,7 +1032,7 @@ if (match.first) {  // true
 现在 `apply` 时，两条栈各自跑 `reject_candidates_for_stack`：
 - 栈A 栈顶 r0（CHAR '0'-'9'），允许 `0`-`9`
 - 栈B 栈顶 q2（CHAR '.'），允许 `.`
-- 外层 `reject_candidates`（`:936`）对每条栈取 reject 的**交集**（只有所有栈都拒绝才最终屏蔽）
+- 外层 `reject_candidates`（`:993`）对每条栈取 reject 的**交集**（只有所有栈都拒绝才最终屏蔽）
 
 所以候选首字符 = `{0-9, .}`（两条栈允许集合的并集）。
 
@@ -903,10 +1044,10 @@ if (match.first) {  // true
 
 **栈A** `[q2, s1, r0]`：栈顶 r0，输入 `'.'`。
 - `match_char(r0, '.')`：`'0' <= '.' <= '9'`？'.' 的 ASCII 是 46，'0' 是 48。46 < 48，**不匹配**
-- `:1033`：match.first 为 false，**栈A 死掉**，不产出新栈
+- `:1090`：match.first 为 false，**栈A 死掉**，不产出新栈
 
 **栈B** `[q2]`：栈顶 q2，输入 `'.'`。
-- `match_char(q2, '.')`：q2 是 CHAR '.'，精确匹配。`pos[1]` 是 q3（RULE_REF），不是 CHAR_RNG_UPPER，走 `:776` 精确匹配分支，`'.' == '.'` -> true
+- `match_char(q2, '.')`：q2 是 CHAR '.'，精确匹配。`pos[1]` 是 q3（RULE_REF），不是 CHAR_RNG_UPPER，走 `:834` 精确匹配分支，`'.' == '.'` -> true
 - match.second 指向 q3（不是 END，RULE_REF 不是序列结束）
 - 去掉栈顶 q2：`new_stack = []`
 - match.second = q3，`is_end_of_sequence(q3)` 为 false，所以把 q3 压回：`new_stack = [q3]`
@@ -949,11 +1090,11 @@ q4 是 RULE_REF 指向 rules[4]（number_rec2），和 number_rec1 结构一样�
 - 栈C 栈顶 r0，允许 `0-9`
 - 栈D 为空
 
-`apply_impl`（`:1339`）检查（`:1347`-`:1352`）：只要有任一栈为空，就允许 EOG（end-of-generation）token（如 `<eos>`）。所以模型此时可以停下——输出 `"3.1"` 是合法的 number。
+`apply_impl`（`:1396`）检查（`:1403`-`:1409`）：只要有任一栈为空，就允许 EOG（end-of-generation）token（如 `<eos>`）。所以模型此时可以停下——输出 `"3.1"` 是合法的 number。
 
 也可以继续生成数字（栈C 还活着），比如再吃一个 `"4"` 就得到 `"3.14"`。每吃一个数字，栈C 再次分裂成"还能吃"和"可以停了"两条，这个循环直到模型选 EOG 或词表耗尽。
 
-如果所有栈都非空却来了 EOG，apply 会把它屏蔽（`:1364`-`:1367`），强制继续生成。这就是语法强制输出的最后一道保险——栈没空就不让你停。
+如果所有栈都非空却来了 EOG，apply 会把它屏蔽（`:1421`-`:1423`），强制继续生成。这就是语法强制输出的最后一道保险——栈没空就不让你停。
 
 ### 4.10 完整生命周期回顾
 
@@ -986,7 +1127,7 @@ q4 是 RULE_REF 指向 rules[4]（number_rec2），和 number_rec1 结构一样�
 
 注意：**采样是单线的**。每步选一个 token，就**永久落定**，不会"等下不对我退回去重选"。所以约束采样必须保守地保留**所有**可能继续的栈。任何一条栈死了就丢，但只要还有一条活着，输出就还能合法。
 
-这就是为什么 `advance_stack` 要枚举所有分支并去重（`:868` 的 `seen` 集合防循环展开）：不能漏掉任何一条活路。也是为什么 `init_impl` 要检测左递归（见第 8 节）——左递归会让 `advance_stack` 无限分裂。
+这就是为什么 `advance_stack` 要枚举所有分支并去重（`:925` 定义 `seen`，`:931`-`:934` 去重）：不能漏掉任何一条活路。也是为什么 `init_impl` 要检测左递归（见第 8 节）——左递归会让 `advance_stack` 无限分裂。
 
 ### 4.12 reject 的一个具体例子
 
@@ -997,7 +1138,7 @@ q4 是 RULE_REF 指向 rules[4]（number_rec2），和 number_rec1 结构一样�
 | `"1"` | match_char(r0,'1')=true -> 不 reject | match_char(q2,'1')=false -> reject | 全 reject? 否，栈A没reject -> **保留** |
 | `"."` | match_char(r0,'.')=false -> reject | match_char(q2,'.')=true -> 不 reject | 栈B没reject -> **保留** |
 | `"\n"` | reject | reject | 全 reject -> **屏蔽** |
-| `"1."` （多字节） | r0匹配'1'，推进栈后展开... s1 | q2匹配'.'? 不，'1'!='.'，reject | 复杂，走 `:1116` 递归 |
+| `"1."` （多字节） | r0匹配'1'，推进栈后展开... s1 | q2匹配'.'? 不，'1'!='.'，reject | 复杂，走 `:1173` 递归 |
 
 对于 `"1."` 这种多字节 token：栈A 吃掉 '1' 后栈变成 `[q2, s1]`，advance_stack 展开后 s1 有两个分支，产生栈顶可能变成 r0（s1 第1分支再吃 digit）或 q2（s1 空分支去吃 '.'）。r0 期待 digit 但 token 剩余是 '.'，match_char 失败；q2 期待 '.'，match_char 成功，继续推进……最终如果某条路径能把 token 所有字节吃完，这个 token 就被保留。这就是 5.2-5.3 的"逐字节试探"逻辑。
 
@@ -1011,17 +1152,17 @@ q4 是 RULE_REF 指向 rules[4]（number_rec2），和 number_rec1 结构一样�
 
 所以必须**逐字节**试探 token 是否能延续当前语法。
 
-### 5.2 算法（`llama_grammar_reject_candidates_for_stack`，`:1053`）
+### 5.2 算法（`llama_grammar_reject_candidates_for_stack`，`:1110`）
 
 对每个候选 token（已 decode 成 code_points 数组，末尾带 0 终止符）：
-1. 取栈顶 `stack_pos`（`:1070`）。
-2. 若是 `TOKEN`/`TOKEN_NOT`（按 token id 匹配）：直接比对 token id（`:1073`-`:1086`）。
+1. 取栈顶 `stack_pos`（`:1127`）。
+2. 若是 `TOKEN`/`TOKEN_NOT`（按 token id 匹配）：直接比对 token id（`:1129`-`:1142`）。
 3. 若是字符类：
-   - 若 token 字节已用完（`*tok.code_points == 0`，`:1092`）：检查有没有半截 UTF-8（`tok.partial_utf8.n_remain != 0`）。有且补不全成合法字符就 reject（`:1095`-`:1097`）；否则**不加入 rejects**（部分接受，见 5.3）。
-   - 若第一个 code point 匹配字符类（`:1099`）：把 token 的 code_points 指针后移一位（`:1100`），栈也推进到 `match_char` 返回的下一位置，**递归**调 `reject_candidates` 处理剩余字节（`:1116`）。
-   - 否则不匹配 -> reject（`:1102`）。
+   - 若 token 字节已用完（`*tok.code_points == 0`，`:1149`）：检查有没有半截 UTF-8（`tok.partial_utf8.n_remain != 0`）。有且补不全成合法字符就 reject（`:1152`-`:1155`）；否则**不加入 rejects**（部分接受，见 5.3）。
+   - 若第一个 code point 匹配字符类（`:1156`）：把 token 的 code_points 指针后移一位（`:1157`），栈也推进到 `match_char` 返回的下一位置，**递归**调 `reject_candidates` 处理剩余字节（`:1173`）。
+   - 否则不匹配 -> reject（`:1158`）。
 
-外层 `llama_grammar_reject_candidates`（`:936`）对**每个**栈都跑一遍 `reject_candidates_for_stack`，对 rejects 取**累积**--只有"所有栈都拒绝"的 token 才最终被屏蔽。换句话说，只要有一条栈能接受这个 token，它就保留。
+外层 `llama_grammar_reject_candidates`（`:993`）对**每个**栈都跑一遍 `reject_candidates_for_stack`，对 rejects 取**累积**--只有"所有栈都拒绝"的 token 才最终被屏蔽。换句话说，只要有一条栈能接受这个 token，它就保留。
 
 ### 5.3 "半匹配"举例
 
@@ -1038,32 +1179,32 @@ q4 是 RULE_REF 指向 rules[4]（number_rec2），和 number_rec1 结构一样�
 
 ### 5.4 partial UTF-8 的细节
 
-多字节 UTF-8 字符（如中文，3 字节）可能被词表切到一个 token 边界上：token 只含前 2 字节。`llama_partial_utf8`（`llama-grammar.h:52`）记录"已累积的位值 + 还差几字节"。`llama_grammar_match_partial_char`（`:788`）算出"这个半截字符可能补全成的码点范围 [low, high]"（`:803`-`:804`），再判断范围是否与栈顶字符类相交（`:815`-`:831`）。相交就保留（有补全成合法字符的可能），不相交就 reject。
+多字节 UTF-8 字符（如中文，3 字节）可能被词表切到一个 token 边界上：token 只含前 2 字节。`llama_partial_utf8`（`llama-grammar.h:52`）记录"已累积的位值 + 还差几字节"。`llama_grammar_match_partial_char`（`:845`）算出"这个半截字符可能补全成的码点范围 [low, high]"（`:860`-`:861`），再判断范围是否与栈顶字符类相交（`:871`-`:888`）。相交就保留（有补全成合法字符的可能），不相交就 reject。
 
-`apply_impl`（`:1371`）decode token 时带上 `grammar.partial_utf8`（前一个 token 留下的半截），保证跨 token 边界的 UTF-8 字符也能正确约束。
+`apply_impl`（`:1428`）decode token 时带上 `grammar.partial_utf8`（前一个 token 留下的半截），保证跨 token 边界的 UTF-8 字符也能正确约束。
 
 ## 一、GBNF grammar 约束采样（src/llama-grammar.cpp）
 
 ### 语法解析（`llama_grammar_parser`）
-- `parse(src)`（:687）把 GBNF 文本解析成 `llama_grammar_rules`
-- 规则由 `llama_grammar_rule`（一系列 `llama_grammar_element`）组成，token 类型：`CHAR`/`CHAR_NOT`/`CHAR_RANGE`/`RULE_REF`/`END` 等
-- `parse_alternates`/`parse_sequence`/`parse_rule`（:434/:451/:663）递归下降
+- `parse(src)`（:744）把 GBNF 文本解析成 `llama_grammar_rules`
+- 规则由 `llama_grammar_rule`（一系列 `llama_grammar_element`）组成，token 类型：`CHAR`/`CHAR_NOT`/`CHAR_RNG_UPPER`/`CHAR_ALT`/`CHAR_ANY`/`RULE_REF`/`TOKEN`/`END` 等
+- `parse_alternates`/`parse_sequence`/`parse_rule`（:444/:461/:716）递归下降
 
 ### 运行时状态：栈式 VM
 `llama_grammar` 持有一组 `stacks`（`llama-grammar.h:134`），每个 stack 是「当前可匹配的规则位置」的活动集合。生成时维护栈，表示语法当前可能所处的状态（详见第 4 节手算）。
 
 ### 采样约束（核心）
-`llama_grammar_apply_impl`（:1339）对**每个候选 token**：
-1. 把 token 的文本片段 decode 成 code_points（`:1371`）
-2. `llama_grammar_reject_candidates`（:936）对每个 stack 调 `reject_candidates_for_stack`（:1053），**剔除**会让语法卡死的 token
-3. 把被拒 token 的 `logit` 设为 `-INFINITY`（`:1378`），产出「被允许的候选子集」，采样器在其间选
+`llama_grammar_apply_impl`（:1396）对**每个候选 token**：
+1. 把 token 的文本片段 decode 成 code_points（`:1428`）
+2. `llama_grammar_reject_candidates`（:993）对每个 stack 调 `reject_candidates_for_stack`（:1110），**剔除**会让语法卡死的 token
+3. 把被拒 token 的 `logit` 设为 `-INFINITY`（`:1435`），产出「被允许的候选子集」，采样器在其间选
 
 > 关键：**按 token 过滤而非字符**。候选 token 的字节序列逐一试探，只有「能延续当前语法状态」的 token 才保留。这就是为什么 `grammar` 采样器能强制 JSON 合法--非法 token 直接被拒。
 
-### 接受（`llama_grammar_accept`，:1042 / `accept_token` :1456）
+### 接受（`llama_grammar_accept`，:1099 / `accept_token` :1513）
 选中 token 后，把它的文本真正推进语法栈，更新状态（供下一个 token 约束）。
 
-### 左递归检测（:955）
+### 左递归检测（:1012）
 预处理阶段检测左递归规则，避免无限递归（`llama_grammar_detect_left_recursion`）。详见第 8 节。
 
 ## 二、PEG 解析（common/peg-parser）
@@ -1128,19 +1269,23 @@ JSON schema ──┐
 
 | 接口 | 函数 | 干什么 |
 |---|---|---|
-| `apply` | `llama_sampler_grammar_apply`（`llama-sampler.cpp:2448`） | 调 `llama_grammar_apply_impl`（`:1339`）：decode 候选 -> `reject_candidates` 算屏蔽集 -> 设 `-INFINITY` |
-| `accept` | `llama_sampler_grammar_accept_impl`（`llama-sampler.cpp:2441`） | 调 `llama_grammar_accept_impl`（`:1382`）-> `llama_grammar_accept_token`（`:1456`）：推进所有栈 |
+| `apply` | `llama_sampler_grammar_apply`（`llama-sampler.cpp:2448`） | 调 `llama_grammar_apply_impl`（`:1396`）：decode 候选 -> `reject_candidates` 算屏蔽集 -> 设 `-INFINITY` |
+| `accept` | `llama_sampler_grammar_accept_impl`（`llama-sampler.cpp:2441`） | 调 `llama_grammar_accept_impl`（`:1439`）-> `llama_grammar_accept_token`（`:1513`）：推进所有栈 |
 | `reset` | `llama_sampler_grammar_reset` | 新序列时清空栈、重建初始栈 |
 
 呼应 `05`：grammar 在链尾 apply 阶段过滤候选，dist 在被允许集合里采样，accept 推进栈。三步循环，直到 EOG。
 
+精确的挂载位置见 `05 §4.3`：grammar 是 `common_sampler_sample` 里的**链外挂件**（`common/sampling.cpp:546-584`），可选 `grammar_first` 两种模式——先掩码再采样，或先普通采样再对单 token 做合法性检查、非法则重置重采。server 请求带 `json_schema`/`grammar` 时，`params.sampling.grammar` 被填成 `COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT`（`common/arg.cpp:1898`），由 `post_decode` 前的 slot 初始化建出 grammar sampler。
+
 ### lazy grammar（按需触发）
 
-`llama-grammar.h:142` 起的 `lazy`/`awaiting_trigger` 字段：lazy 模式下，grammar 先不约束，等模型输出"触发词/触发 token/触发正则"后才开始约束。常用于"模型先输出散文，遇到 `<tool_call>` 后强制 JSON"的场景。触发前 `apply` 直接 return（`:1342`-`:1344`），触发后回放 buffer 里的 token 重建栈（`:1404`-`:1422`）。
+`llama-grammar.h:142` 起的 `lazy`/`awaiting_trigger` 字段：lazy 模式下，grammar 先不约束，等模型输出"触发词/触发 token/触发正则"后才开始约束。常用于"模型先输出散文，遇到 `<tool_call>` 后强制 JSON"的场景。触发前 `apply` 直接 return（`:1399`-`:1401`），触发后回放 buffer 里的 token 重建栈（`:1444`-`:1484`）。
+
+触发式约束的上层自动决策见 `13b`：从 chat template 的差分分析里推断该模型用哪种工具格式、触发标记是什么，再据此生成 PEG/GBNF 与 lazy 触发配置。
 
 ## 四、左递归检测（预处理）
 
-`llama_grammar_detect_left_recursion`（`:955`）在 `init_impl`（`:1150` / `:1243`）里跑。CFG 允许 `A -> A B` 这种左递归，但本实现用栈展开，遇到左递归会无限分裂（`advance_stack` 的 `seen` 集合虽能防死循环，但会导致初始栈为空，行为不对）。所以预处理检测到就拒绝：
+`llama_grammar_detect_left_recursion`（`:1012`）在 `init_impl`（`:1183` / `:1252`）里跑。CFG 允许 `A -> A B` 这种左递归，但本实现用栈展开，遇到左递归会无限分裂（`advance_stack` 的 `seen` 集合虽能防死循环，但会导致初始栈为空，行为不对）。所以预处理检测到就拒绝：
 
 ```cpp
 if (llama_grammar_detect_left_recursion(vec_rules, i, ...)) {
@@ -1152,7 +1297,7 @@ if (llama_grammar_detect_left_recursion(vec_rules, i, ...)) {
 写 GBNF 时把左递归改写成右递归即可（`A -> B A'`，`A' -> B A' | <空>`），就像 `handle_repetitions` 对 `+` 做的那样。
 
 ## 追问方向
-- `reject_candidates_for_stack` 的具体栈推进算法（`llama-grammar.cpp:1053`-`:1122`，本篇第 5 节已展开）
+- `reject_candidates_for_stack` 的具体栈推进算法（`llama-grammar.cpp:1110`-`:1179`，本篇第 5 节已展开）
 - `common_grammar_builder` 如何把 PEG 转成 GBNF（`common/peg-parser.cpp:1713`，本篇第 7 节已展开）
 - JSON schema -> grammar 的转换（`common/json-schema-to-grammar.cpp`，`examples/json_schema_to_grammar.py`）
-- lazy grammar 的触发回放细节（`:1382`-`:1427`）
+- lazy grammar 的触发回放细节（`:1439`-`:1496`）

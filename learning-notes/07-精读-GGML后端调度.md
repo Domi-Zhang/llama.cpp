@@ -4,6 +4,8 @@
 > 前置：已读 `00a`（张量/计算图/后端）、`01`（构图）、`02`（Attention）、`03`（MoE），知道 `decode -> graph_compute -> ggml_backend_sched_graph_compute_async`。
 > 2026-08-17 修订：扩充为初学者详细版（split/显存复用图解）。
 > 2026-09-17 修订：补充总体流程图、切图 pass1/pass2 示例、执行流程图、best-fit 分配实例、MoE 合并连续段实例。
+> 2026-12-08 补强：6 节点 3 split 改 Mermaid、op -> backend 判定总表（含 offload / ROPE / 强制切段）
+> 衔接：CPU 后端的算子实现见 `09b`；CUDA 的融合与 split 见 `09`；MoE 权重按需搬运见 `03 §显存`。
 
 ## 0. 为什么需要调度器
 
@@ -82,34 +84,23 @@ ggml_backend_sched_graph_compute_async(sched, graph)              (:1889)
 
 切分结果（3 个 split）：
 
-```
-      Split 0 (CPU)               Split 1 (GPU)              Split 2 (CPU)
-  ┌─────────────────┐         ┌──────────────────────┐    ┌─────────────────┐
-  │                 │         │                      │    │                 │
-  │  W_emb  (CPU)   │         │  W_attn1 (GPU)       │    │  W_lm   (CPU)   │
-  │     |           │         │     |                │    │     |           │
-  │  embed          │         │  attn1 -> ffn1       │    │  lm_head        │
-  │     |           │         │     -> attn2 -> ffn2 │    │     |           │
-  │  emb_out        │ copy ──>│     |                │    │  logits         │
-  │  (CPU buffer)   │ CPU->GPU│  ffn2_out (GPU buf)  │<── copy GPU->CPU    │
-  │                 │         │                      │    │                 │
-  └─────────────────┘         └──────────────────────┘    └─────────────────┘
-   nodes: [embed]              nodes: [attn1,ffn1,         nodes: [lm_head]
-                                 attn2,ffn2]
-   inputs: []                   inputs: [emb_out]          inputs: [ffn2_out]
-   backend: CPU                 backend: GPU               backend: CPU
+```mermaid
+flowchart LR
+    subgraph S0["Split 0 · CPU"]
+        E0["W_emb(CPU)<br/>embed"] --> O0["emb_out<br/>CPU buffer"]
+    end
+    subgraph S1["Split 1 · GPU"]
+        O1["emb_out_cpy<br/>GPU buffer"] --> A1["attn1"] --> F1["ffn1"] --> A2["attn2"] --> F2["ffn2"]
+        F2 --> O2["ffn2_out<br/>GPU buffer"]
+    end
+    subgraph S2["Split 2 · CPU"]
+        O3["ffn2_out_cpy<br/>CPU buffer"] --> H["lm_head<br/>W_lm(CPU)"] --> L["logits"]
+    end
+    O0 -->|"copy CPU->GPU"| O1
+    O2 -->|"copy GPU->CPU"| O3
 ```
 
-**每个 split 的输入/输出**：
-
-- Split 0：输入无（`W_emb` 是权重不是图输入），输出 `emb_out`。
-- Split 1：输入 `emb_out`（CPU 来），输出 `ffn2_out`。
-- Split 2：输入 `ffn2_out`（GPU 来），输出 `logits`。
-
-**需要跨后端拷贝的张量**：
-
-- `emb_out`：CPU buffer -> GPU buffer（在 Split 1 开始前拷）。
-- `ffn2_out`：GPU buffer -> CPU buffer（在 Split 2 开始前拷）。
+节点归属：`[embed] / [attn1, ffn1, attn2, ffn2] / [lm_head]`；每个 split 的 `inputs[]` 依次是 `[] / [emb_out] / [ffn2_out]`。
 
 `split->inputs[]` 数组（`ggml-backend.cpp:768`，容量 `GGML_SCHED_MAX_SPLIT_INPUTS = 30`，:757）就记录这些跨后端张量。调度器还会为每个 input 在目标后端**创建一个同 layout 的拷贝张量** `input_cpy`（:1354-1369），后续 split 的节点 `src[j]` 会被改写成指向 `input_cpy`（:1370），这样 split 内部所有节点看到的都是同一后端的张量。
 
@@ -146,6 +137,30 @@ pass 1 之后还有大量节点没分配（比如两个权重节点之间的 add
 所以 CPU 几乎只在两种情况下被用到：权重在 CPU 上（pass 1 的 `1.wgt` 路径），或某算子 GPU 不支持只能靠 CPU 兜底。
 
 后续 pass 3（:1152 升级到更高优先级后端）、pass 4（:1213 给 view_src 和 src 补全）、pass 5（:1245 真正切段、登记 inputs/copies）属于收尾。最终 `sched->splits[]` 数组里每个元素记录 `i_start`/`i_end`（节点区间）、`backend_id`、`inputs[]`、`n_inputs`。
+
+### op -> backend 判定总表
+
+把上面几趟扫描压缩成一张「一个节点为何落到某个后端」的判定表。按判断顺序自上而下，先命中先返回：
+
+| 顺序 | 条件 | 结果后端 | 代码 |
+|---|---|---|---|
+| 0 | 用户 `ggml_backend_sched_set_tensor_backend` 钉过 | 用户指定，任何 pass 都不覆盖 | pass 1 入口 `:1038-1040`、`:1047-1049`（`usr` cause） |
+| 1 | 节点已预分配到某个 buffer | 支持该 buffer 类型且 `supports_op` 的**最高优先级**后端；都不支持则打印 warning 并返回 -1（之后靠拷贝） | `backend_from_buffer` `:845-867`、`1.dst` |
+| 2 | `view_src` 有 buffer | 跟随源张量的后端（零拷贝 view 的前提） | `:886-892`、`1.vsrc` |
+| 3 | 图输入（`GGML_TENSOR_FLAG_INPUT`） | 最后一个后端（约定为 CPU），如 token ids | `:901-906`、`1.inp` |
+| 4 | 某个 src 是 `USAGE_WEIGHTS` 权重 | 跟随权重 buffer 的后端；**ROPE 例外**（频率表太小，不据此选后端） | `:908-929`、`1.wgt` |
+| 4b | 权重在 host（CPU），`op_offload` 开启，高优先级后端 `supports_op` + `ggml_backend_offload_op` | 把算子 offload 到该 GPU 后端，权重走按需拷贝 | `:917-926`、`1.off`；MoE 按需搬运即此路径（§三） |
+| 5 | 以上都没线索 | pass 2 从相邻已分配节点扩展：GPU 标记向下/向上扩，CPU 标记不扩 | `:1072-1150`、`2.expd/2.sup` |
+| 6 | 扩展后仍未分配 | pass 3 尝试升级到更高优先级后端（buf 类型兼容即可） | `:1152-1200` |
+| 7 | 每步分配前都检查 `ggml_backend_supports_op` | 不支持则退化到下一个后端，CPU 永远兜底 | `:1006-1010`、`:854` |
+| 8 | 切段时（pass 5）src 权重位于不兼容后端，或 split 输入达 30 个上限 | **强制开新 split**，让前段 offload 权重尽早释放 | `:1282-1300`、`:757` |
+
+几个容易误判的点：
+
+- **「权重决定后端」不是绝对的**：第 4b 条允许把 CPU 上的权重临时 offload 到 GPU 算（只要后端声明 `offload_op`）。llama.cpp 里 `-ngl` 只决定权重 buffer 放哪，具体算子仍可能被调度器搬来搬去。
+- **ROPE 被特殊对待**（`:916`）：它的 `freqs` 张量很小，若按权重归属会把整个 rope 算子钉死在 CPU；所以跳过权重线索，交给扩展/升级逻辑。
+- **CPU 是「兜底」不是「默认」**：`sched_new` 断言最后一个后端必须能接所有 op（`:1736`），所以没被任何 GPU 认领的节点最终都落到 CPU，而不是报错。
+- **split 边界不只由后端不同触发**：即使相邻节点同后端，权重跨界或输入过多也会切（第 8 条），这决定了 MoE 层为什么常出现大量小 split。
 
 #### 例子：pass 1 + pass 2 逐步推演
 

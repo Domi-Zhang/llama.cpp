@@ -3,6 +3,8 @@
 > 日期：2026-08-13 | 核心文件：`ggml/src/ggml-cuda/`
 > 前置：已读 `07`（后端调度）。CUDA 是 llama.cpp 最重要的 GPU 后端。
 > 2026-08-17 修订：扩充为初学者详细版（CUDA 入门+策略动机）。
+> 2026-12-08 补强：matmul 选路决策图、与 CPU 后端的对照
+> 衔接：CPU 的同一算子实现见 `09b`；量化格式见 `06`；split 调度见 `07`。
 
 ## CUDA 执行模型 5 分钟入门
 
@@ -195,6 +197,35 @@ CUDA 实现 `ggml_backend_i`，其中：
 
 ## 核心：matmul 的四种策略（`ggml_cuda_mul_mat`，:2541）
 
+从整图执行到具体内核的调用链：
+
+```text
+ggml_backend_cuda_graph_compute            ggml-cuda.cu:4468
+ └─ ggml_cuda_graph_evaluate_and_capture   :4237   # 可捕获/回放 CUDA Graph
+     └─ for node in cgraph                 :4335
+         └─ ggml_cuda_compute_forward      :2791
+             └─ case GGML_OP_MUL_MAT       :2980
+                 └─ ggml_cuda_mul_mat      :2541
+                     量化权重, src1/dst 均 F32:
+                      ├─ n <= 8 且 should_use_mmvq (:2585) -> mul_mat_vec_q  :2614
+                      └─ should_use_mmq (:2582)            -> mul_mat_q      :2616
+                     未量化权重:
+                      ├─ should_use_mmvf -> mul_mat_vec_f :2608
+                      └─ should_use_mmf  -> mul_mat_f     :2612
+                     多卡 split: ggml_cuda_op_mul_mat :2622
+```
+
+顺序很关键：`:2614` 在 `:2616` 之前，所以"量化且 n <= 8"总走 mmvq；只有 n > 8 且硬件允许才进 mmq。
+
+| 函数 | 输入 | 输出/写回 | 由谁调用 |
+|---|---|---|---|
+| `ggml_backend_cuda_graph_compute` (:4468) | backend, cgraph | 返回 `ggml_status` | 后端接口 `.graph_compute` (:4809) |
+| `ggml_cuda_compute_forward` (:2791) | ctx, dst 节点 | 返回 bool；按 `dst->op` 写 dst | 节点循环 (:4335) |
+| `ggml_cuda_mul_mat` (:2541) | ctx, src0/src1/dst | 无返回，选路后写 dst | `GGML_OP_MUL_MAT` (:2980) |
+| `ggml_cuda_mul_mat_vec_q` (mmvq.cu:1123) | ctx, src0/src1/dst | 写 `dst->data` | :2615 |
+| `ggml_cuda_mul_mat_q` (mmq.cu:77) | 同上 | 写 `dst_d` | :2617 |
+| `ggml_cuda_mul_mat_vec_f` (mmvf.cu:629) / `_f` (mmf.cu:13) | 同上 | dst F32 | :2611 / :2613 |
+
 `mul_mat` 是 FFN/attention 的主算子，按「权重类型 + src1 形状 + 硬件」选策略。决策代码在 `ggml-cuda.cu` :2550-2558，先按类型给初值，再叠加硬件判断：
 
 | 策略 | 条件 | 实现 | 什么时候用 | 为什么该场景用它 |
@@ -213,7 +244,7 @@ bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && src1==F32 && dst==F32
 bool use_mul_mat_q     = ggml_is_quantized(src0->type) && src1==F32 && dst==F32;
 ```
 
-随后对每张卡叠加硬件判断（:2573-2585）：`ggml_cuda_should_use_mmq` / `_mmf` / `_mmvf` / `_mmvq` 会根据 cc（compute capability）、`src1->ne[1]`、权重形状决定是否真的启用。例如旧卡没有 Tensor Core，mmq 退化到 dp4a 路径（`MMQ_DP4A_MAX_BATCH_SIZE = 64`，`mmq.cuh` :12），批量不够大就切回 mmvq。
+随后对每张卡叠加硬件判断（:2573-2585）：`ggml_cuda_should_use_mmq` / `_mmf` / `_mmvf` / `_mmvq` 会根据 cc（compute capability）、`src1->ne[1]`、权重形状决定是否真的启用。mmvq 的批量门槛是 `MMVQ_MAX_BATCH_SIZE = 8`（`mmvq.cuh:3`），即 `src1->ne[1] <= 8` 才走向量核。例如旧卡没有 Tensor Core，mmq 退化到 dp4a 路径（`MMQ_DP4A_MAX_BATCH_SIZE = 64`，`mmq.cuh` :12），批量不够大就切回 mmvq。
 
 伪代码（合并硬件判断后的最终决策）：
 ```
@@ -221,12 +252,31 @@ if 权重未量化:
     if n_tokens == 1 and 形状适合:           use mmvf      # 向量路径
     else:                                    use mmf/cuBLAS
 else:  # 权重量化
-    if n_tokens <= MMVQ_MAX_BATCH_SIZE:      use mmvq       # 小批量走向量路径
-    elif 硬件支持 mmq 且 n_tokens 足够大:     use mmq        # 批量走分块
+    if n_tokens <= 8:                        use mmvq       # 小批量走向量路径
+    elif 硬件支持 mmq and n_tokens > 8:      use mmq        # 批量走分块
     else:                                    fallback mmvq  # 老卡或小批量
 ```
 
-关键判断：`use_mul_mat_q = ggml_is_quantized(src0) && ...`，即只要权重是量化的就走 mmq--所以**绝大多数已量化模型走 mmq**。
+关键判断：`use_mul_mat_vec_q` 在 `use_mul_mat_q` 之前判断，即"量化且 `src1->ne[1] <= 8`"优先走 mmvq；只有批量超过 8 且硬件允许时才走 mmq。所以**量化模型并不是一律 mmq**：decode 阶段（n=1）走 mmvq，prefill 阶段（n>8）才主要走 mmq。
+
+### 选路决策图
+
+```mermaid
+flowchart TD
+    A["mul_mat<br/>权重类型 / n_tokens / cc"] --> Q{"权重是量化类型?"}
+    Q -->|"否（f32/f16/bf16）"| N1{"n_tokens 很小<br/>且形状适合?"}
+    N1 -->|"是，n=1"| VF["mmvf<br/>向量 kernel"]
+    N1 -->|"否，批量"| MF["mmf / cuBLAS"]
+    Q -->|"是"| N2{"n_tokens <= 8?<br/>(MMVQ_MAX_BATCH_SIZE)"}
+    N2 -->|"是"| VQ["mmvq<br/>直接读量化 block"]
+    N2 -->|"否"| N3{"should_use_mmq<br/>cc / 形状 / tile"}
+    N3 -->|"是"| MQ["mmq<br/>分块 + Tensor Core"]
+    N3 -->|"否（老卡/形状不匹配）"| FB["反量化 + cuBLAS<br/>或回退 mmvq"]
+```
+
+四个叶子路径的共性是「**权重字节流是瓶颈时走向量/向量核，算术强度高时走 GEMM/Tensor Core**」。同一份 Q4_0 权重，decode 与 prefill 会落到完全不同的两个 kernel，这就是 §「同一份 Q4_0 权重的两个实例」量级差异的来源。
+
+对照 CPU：同样一个 `mul_mat` 在 `09b` 里按 `vec_dot` + 任务切分走，没有 Tensor Core 概念，但「量化权重直接进点积、不整体反量化」的原则一致（`06 §7`）。
 
 ## mmq（量化 matmul）的数据流直觉
 
@@ -243,6 +293,15 @@ else:  # 权重量化
 - 权重始终以 4bit/8bit 形态过显存带宽，相比 f16 少读 2~4 倍字节。
 - 反量化只发生在寄存器/共享内存里，延迟隐藏在算术流水线后面。
 - 分块后整块塞进 Tensor Core，每个时钟周期完成 `m x n x k` 的乘加（下节展开）。
+
+## 同一份 Q4_0 权重的两个实例
+
+取 `W{4096,4096}`（Q4_0）、激活 `src1{4096,n}`、输出 `dst{4096,n}`。Q4_0 每 32 个值占 18 字节（`ggml-common.h:184-189`），权重共 `4096*4096/32*18 = 9 MiB`；同形状 f16 为 32 MiB，差约 3.6 倍。
+
+- **decode `n=1`（走 mmvq）**：`1 <= MMVQ_MAX_BATCH_SIZE(=8)`。权重按行流式读一遍 9 MiB；激活转 `block_q8_1` 共 `4096/32*36 = 4.5 KiB`；dst 仅 16 KiB。写回边界是"每个 block 负责的输出行，同步写各 token 列"（`mmvq.cu:668/743`）。
+- **prefill `n=512`（走 mmq）**：`512 > 8`，mmvq 条件失败；Turing+ 上 `should_use_mmq` 为真。MMQ 按 M/N tile 划分（`mmq.cuh:3958-3961`，`mmq_x` 最大 128），n=512 约 4 个 n-tile，权重逻辑读取约 `4*9 = 36 MiB`（可被 L2 缓解）；激活按 `block_q8_1_mmq`（144 B / 128 值）约 2.25 MiB；dst 写回 8 MiB。写回边界变成"每个 M/N tile 的 f32 累加块"（`mmq.cuh:3187/3215`）。
+
+注意 `MMQ_DP4A_MAX_BATCH_SIZE = 64`（`mmq.cuh:12`）是 dp4a 路线的门槛，不是 mmvq/mmq 的分界；分界是 8。旧于 Turing、但带 fp16 MMA 的卡（如 Volta）在 n=512 时 MMQ 可能关闭，落到反量化 + cuBLAS。
 
 ## Tensor Core / WMMA 一句话直觉
 

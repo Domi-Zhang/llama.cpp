@@ -3,6 +3,8 @@
 > 日期：2026-08-13 | 核心文件：`gguf-py/gguf/`（gguf_writer.py / gguf_reader.py / constants.py）
 > 2026-08-17 修订：扩充为初学者详细版（迷你 GGUF 字节布局手推）
 > 前置：已读 `00`/`00a`/`08`。GGUF 是 llama.cpp 的模型容器，加载器（`src/llama-model-loader.cpp`）按同样布局读。
+> 2026-12-08 补强：坏文件拒绝路径表、adapter GGUF 与模型 GGUF 的差异
+> 衔接：转换端写文件见 `08`；加载链见 `08b`；adapter 加载与叠加见 `17`。
 > 注：仓库当前没有 `docs/gguf.md`，规格以 `gguf-py/gguf/constants.py` 与 `gguf_writer.py` 为准。
 
 ## 作用
@@ -182,6 +184,43 @@ name `"blk.0.attn_q.weight"` 20 字符；n_dims=2；shape 倒序存为 `{3, 2}`�
 
 ## 读取端（`gguf_reader.py` + `llama-model-loader.cpp`）
 
+从文件到 `ggml_tensor.data` 的两条链路：
+
+```text
+[Python] GGUFReader.__init__             gguf_reader.py:132
+ ├─ _build_fields -> ReaderField(:39).contents() :57    :289
+ ├─ data_offset = pad(...)                              :181-184
+ └─ _build_tensors -> ReaderTensor(:100)                :318
+      data = _get(...).reshape(np_dims)  (memmap view)  :367
+
+[C++] llama_model_loader
+ gguf_init_from_file 定义 gguf.cpp:979 <- 调用 llama-model-loader.cpp:547
+   magic/version/n_kv/n_tensors -> KV(:545) -> tensor info(:620)
+   ctx->offset = gr.tell()（数据区起点）:759
+   no_alloc=true -> 只建 ggml_tensor 占位，不读 blob :866
+ ├─ weights_map.emplace(name, llama_tensor_weight)      :584
+ │     offs = data_offset + tensor_offset               .h:45
+ ├─ init_mappings() -> llama_mmap 整文件映射            :1335 / :1351
+ └─ load_data_for(cur)                                  :1385
+      w = require_weight(name) :1386
+      use_mmap ? cur->data = mmap_addr + w.offs :1391
+               : file->seek + read_raw 拷贝     :1399-1400
+```
+
+| 环节 (file:line) | 输入 | 输出/副作用 | 调用者 |
+|---|---|---|---|
+| `ReaderField.contents` gguf_reader.py:57 | parts/type | 标量或列表 | `_build_fields` |
+| `ReaderTensor` gguf_reader.py:100 | field | 元信息 + memmap view | `_build_tensors` |
+| `gguf_init_from_file` gguf.cpp:979 | 路径 + params | `gguf_context`（offset/size/info） | loader:547 |
+| `llama_tensor_weight` .h:39 | gguf_ctx + tensor | `{idx, offs, tensor}` | loader:584 |
+| `init_mappings` .cpp:1335 | files | `mappings[]` | loader |
+| `load_data_for` .cpp:1385 | ggml_tensor | 赋 `cur->data` | 装载各层 |
+
+**用前面 152 字节的例子走一遍**：`data_offset=128`、张量区内 `offset=0`、F32、shape `{3,2}`、6 个元素 24 B。
+
+- Python：`_build_fields` 得到 `ReaderField(offset=20, name="llama.context_length", types=[UINT32])`，`contents()` -> `4096`；`_build_tensors` 产出 `ReaderTensor(name="blk.0.attn_q.weight", tensor_type=F32, n_elements=6, n_bytes=24, data_offset=128+0=128, data=_get(128, np.float32, 6).reshape((2,3)))`，视图即 `[[1,2,3],[4,5,6]]`。
+- C++：`gguf_context` 得 `offset=128`、`info[0].offset=0`；`no_alloc=true` 时 `ggml_tensor.data=nullptr`。`llama_tensor_weight.offs = 128+0 = 128`；`load_data_for` 令 `cur->data = mmap_addr+128`，读 24 B 即 `1.0..6.0`（:1391）。
+
 ### `gguf_reader.py`：惰性读取
 `GGUFReader.__init__`（`gguf_reader.py:132`）第一步 `np.memmap(path, mode='r')`（:133），把整个文件 mmap 进 numpy 数组，**不真正读盘**。之后所有 `_get(offset, dtype, count)`（:197）只是返回 memmap 的 view，操作系统按页 demand-load。
 
@@ -203,6 +242,47 @@ C++ 端流程对应：
 4. `load_data_for(cur)`（:1385）按 tensor name 找到 `w`，如果 `use_mmap`：`cur->data = (uint8_t *)mapping->addr() + w.offs`（:1391）——**直接把指针指向 mmap 区域，零拷贝**；不用 mmap 时才 `file->seek + read_raw` 拷贝（:1399-1400）。
 
 所以"加载模型"实际上是：读头→建索引→mmap→给每个 ggml_tensor.data 赋指针。真正的页故障发生在第一次访问张量数据时，由 OS 按需读盘。`ml.get_key(LLM_KV_*)`（`llama-model-loader.cpp:400`）就是按标准 KV 键名（如 `llama.context_length`）从 `metadata` 里取元数据。
+
+## 附一：坏文件是怎么被拒的
+
+GGUF 读取端（`ggml/src/gguf.cpp` 的 `gguf_init_from_file`）在解析头部的每一步都做校验，错误信息很具体，可以据此反推文件哪里坏了：
+
+| 症状 | 校验点 | 报错/行为 |
+|---|---|---|
+| 文件根本不是 GGUF | 前 4 字节 magic 必须等于 `GGUF` | `invalid magic characters: '????', expected 'GGUF'`（`:456-475`） |
+| 版本号是 0 | `version == 0` | `bad GGUF version`（`:485-487`） |
+| 大小端反了 | 小端文件在大端机器（或反之）读出的 version 高位异常，用 `version & 0xFFFF == 0` 判断 | `is there a mismatch between the host and model endianness?`（`:489-499`） |
+| 版本太老/太新 | v1 已不支持；`version > GGUF_VERSION` | 对应错误（`:502-509`） |
+| 张量/KV 数量异常 | `n_tensors`/`n_kv` 为负或超过 `SIZE_MAX/sizeof(...)` | 拒绝加载，防越界（`:515-533`） |
+| 字符串长度越界 | 读 key/字符串前先检查 `len` 不超过剩余文件 | 拒绝并报 offset |
+| 张量 offset 越界 | `data_offset + tensor.offset` 超出文件长度 | 加载阶段报错 |
+
+**为什么版本号能顺带检测大小端**：GGUF 头里的 version 是 4 字节小端整数。正常值 3 在文件里是 `03 00 00 00`；如果读端按大端解释会得到 `0x03000000`，高位非零但低 16 位全 0。代码就是拿 `version & 0x0000FFFF == 0` 当「疑似字节序错」的启发式，比单独存一个字节序标记省 4 字节。跨平台分发模型时看到这条报错，基本可以确定是转换端/读取端字节序不一致，而不是文件损坏。
+
+**对齐 padding 不校验内容**：数据区按 `data_alignment`（默认 32）补齐，读取端只是跳过这些字节，不检查它们是否为 0。所以 padding 里残留垃圾不会报错——但也别指望靠 padding 藏数据，有的工具重写文件时会清零。
+
+## 附二：adapter GGUF 与模型 GGUF 的差异
+
+LoRA adapter 也用 GGUF 容器，但读取入口完全不同：模型走 `llama_model_load_from_file`，adapter 走 `llama_adapter_lora_init` -> `llama_adapter_lora_init_impl`（`src/llama-adapter.cpp:149`）。后者在读完 KV 后强制检查两件事（`:202-218`）：
+
+```cpp
+general.type == "adapter"      // 否则 "expect general.type to be 'adapter'"
+adapter.type == "lora"         // 否则 "expect adapter.type to be 'lora'"
+adapter.lora.alpha 存在        // 缺了直接抛异常
+```
+
+结构差异：
+
+| | 模型 GGUF | adapter GGUF |
+|---|---|---|
+| `general.type` | `model`（或缺省） | **`adapter`** |
+| tokenizer/超参 KV | 必需 | 绝大多数不需要（aLoRA 例外，见 `17 §4`） |
+| 张量名后缀 | `.weight`（如 `blk.0.attn_q.weight`） | `.lora_a` / `.lora_b` |
+| 张量形状 | 完整权重 `[n_embd, n_embd]` | A `[r, n_embd]`、B `[n_embd, r]`（r 很小） |
+| 加载去向 | 直接成为模型权重 | 存进 `llama_adapter_lora::weights`，构图时叠加（`17 §3`） |
+| 与 base 的绑定 | 无 | 按张量名匹配 base 的对应权重；对不上就忽略该张量 |
+
+所以 adapter GGUF 是「同一容器、不同契约」：容器层（magic/version/KV/张量表）完全复用，语义层靠 `general.type` 分流。读到一个 `.gguf` 先看这个字段，就能知道该用哪个初始化函数。
 
 ## 版本兼容策略
 

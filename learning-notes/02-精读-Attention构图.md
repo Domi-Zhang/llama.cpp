@@ -2,7 +2,9 @@
 
 > 日期：2026-08-13 | 核心文件：`src/llama-graph.cpp:2066` `build_attn_mha`
 > 前置：已读 `01-精读-LLaMA解码器构图`，知道每层 attention 的入参。
+> 衔接：mask 的跨序列语义与 `seq_cp` 详见 `16 §5/§6`；GQA 的 KV cache 尺寸账见 `04 §3`；MLA 变体见 `04b §3.3`。
 > 2026-08-17 修订：扩充为初学者详细版（在线 softmax 手算例子等）。
+> 2026-12-08 补强：GQA 头映射表、跨序列 mask 判定表与共享 cell 语义、在线 softmax 状态演进图。
 > 记法约定：**ggml 张量维度用花括号 `ne = {d0, d1, ...}`**（`ne[0]` 是连续维）；第 2 节手算推导里的 `[行, 列]` 是数学矩阵记法（NumPy 行主序），两种括号方向相反，见 `00a`。
 
 ## 作用
@@ -187,6 +189,31 @@ batch 推理时，一个 batch 里可能同时有多个独立序列（A 和 B）
 
 注意这里因果掩码和序列隔离叠加生效：`b1` 不能看 `b2`（因果，假设 b2 在未来 cell），也不能看任何 `a*`（序列隔离）。代码里这两步是顺序判断的：先 `seq_has`（`:1622`），后 `p0 > p1`（`:1639`），任一不满足就 `goto skip` 写 `-inf`。
 
+把上例的完整判定过程列成表（cell 位置：`a0=0, a1=1, b0=0, b1=1`；query 是 `a1` 与 `b1`，都在 pos=1）：
+
+| query | cell j | `seq_has(j, seq)` | `p0 > p1`？ | 结果 |
+|---|---|---|---|---|
+| a1 | a0 (p=0) | 是（seq A） | 0 > 1 否 | keep `0` |
+| a1 | a1 (p=1) | 是（seq A） | 1 > 1 否 | keep `0` |
+| a1 | b0 (p=0) | 否（seq B） | - | drop `-inf` |
+| a1 | b1 (p=1) | 否（seq B） | - | drop `-inf` |
+| b1 | a0 | 否 | - | drop `-inf` |
+| b1 | a1 | 否 | - | drop `-inf` |
+| b1 | b0 (p=0) | 是（seq B） | 0 > 1 否 | keep `0` |
+| b1 | b1 (p=1) | 是（seq B） | 1 > 1 否 | keep `0` |
+
+### 共享 cell 时 mask 会「漏光」
+
+上面的例子假设 cell 只属于一个序列。但 16 §5 的 `seq_cp` 会让**同一个 cell 同时属于多个序列**（位集里两位都置 1）。这时 `seq_has(j, B)` 返回真，序列 B 的 query 就能看到从 A 复制过来的历史——这正是 prompt cache 复用想要的效果：
+
+```
+a0..a2 属于 {A}；seq_cp(A -> B) 后 a0..a2 的位集 = {A, B}
+query b3（pos=3）的 mask 行：
+[a0, a1, a2, b3] = [0, 0, 0, 0]     <- 共享的前缀可见，且因果允许
+```
+
+所以「跨序列隔离」不是「按 seq_id 硬隔离」，而是「按 cell 的归属位集隔离」：**没被复制过的 cell 严格隔离，被 `seq_cp` 显式共享的 cell 才互相可见**。这也解释了为什么 `seq_cp` 之后 `seq_rm` 必须小心——删掉 A 只会摘掉位集里的 A 位，cell 因仍属于 B 而保留（见 16 §5.3）。
+
 `set_input_kq_mask` 还支持一个加速：同一个序列的多个 query token 共享大部分 mask（只有「靠近 batch 内其他 token 位置」的 cell 会变），用 `seq_srct`/`seq_idxs` 跳过重复计算（`:1556-1601`，注释引用 PR #18842）。这一段是性能优化，不影响 mask 的语义。
 
 ## 从分数到输出：加权 V 与整层收尾
@@ -213,9 +240,46 @@ out_2 = 0.0179*V_0 + 0.0066*V_1 + 0.9756*V_2        = [ 1.15,  1.04]
 
 以 `cparams.flash_attn` 开关分叉（`src/llama-graph.cpp:2089`：`use_flash_attn = cparams.flash_attn && kq_b == nullptr`），这是性能分水岭。
 
+### 调用链与形状实例
+
+```
+models/<arch>.cpp 层循环
+ └─ build_qkv :1190            # 可选；部分模型仍内联算 Q/K/V
+     └─ build_attn :2226...    # 6 个重载按 inp 类型分派
+         ├─ cpy_k/cpy_v :2349-2350
+         ├─ kq_mask = inp->get_kq_mask() :2353
+         └─ build_attn_mha :2066
+             ├─ n_stream = k->ne[3] :2079；view_4d 拆流 :2081
+             ├─ permute q/k/v :2083-2085   {d,H,L,S} -> {d,L,H,S}
+             ├─ use_flash_attn = cparams.flash_attn && kq_b == nullptr :2089
+             ├─[A] flash_attn_ext :2106 -> sinks :2110 -> reshape_2d :2130
+             └─[B] mul_mat(k,q) :2132 -> soft_max_ext :2166
+                  -> mul_mat(v,kq) :2176 -> permute :2185 -> cont_2d :2188
+         └─ build_lora_mm(wo) :2264 -> wo_b add :2271
+```
+
+`build_attn` 只是重载分派，两条路径都汇入 `build_attn_mha`；函数属于 `llm_graph_context`（早期笔记里的 `llm_build_context` 已改名）。
+
+| 函数 | 输入形状 | 输出/副作用 | 调用者 |
+|---|---|---|---|
+| build_qkv :1190 | cur `{n_embd,L}` | Q/K/V `{d,H,L}` | 模型层 |
+| build_attn :2226... | Q/K/V `{d,H,L}` | 写 KV cache(:2349)；返回 `{n_embd,L}` | 模型层 |
+| build_attn_mha :2066 | q/k/v `{d,L,H,S}` | 返回 `{d*H,L*S}`；展开入 gf(:2196) | 6 个 build_attn |
+| flash_attn_ext :2106 | q/k/v `{d,L,H,S}` | 融合算子，不物化 `{L,L}` | 路径 A |
+| 三算子 :2132/2166/2176 | 同上 | 显式物化 kq `{L,L,H,S}` | 路径 B |
+| build_lora_mm(wo) :2264 | `{d*H,L}` | `{n_embd,L}` | build_attn |
+
+**实例：n_tokens=3, n_head=2, n_embd_head=2（n_embd=4）**
+
+- 投影 Q/K/V `{2,2,3}`；`n_stream=1`。
+- permute 后 q/k/v = `{d,L,H,S}` = `{2,3,2,1}`。
+- 路径 A：flash 输出 `{2,2,3,1}`（已含 permute）-> reshape `{4,3}`。
+- 路径 B：`kq = mul_mat(k,q)` 收缩 d -> `{L,L,H,S}` = `{3,3,2,1}`；softmax 同形；v 转置 `{3,2,2,1}` 后 `mul_mat(v,kq)` 收缩 L -> `{d,L,H,S}` = `{2,3,2,1}`；permute -> `{2,2,3,1}`；cont_2d -> `{4,3}`。
+- 两路径都返回 `{d*H,L}` = `{4,3}`；`wo{4,4}` 投影后仍 `{4,3}`，即手算里"每 token 2 维 x 2 头拼成 4 维"。
+
 ### 路径 A：Flash-Attention（`ggml_flash_attn_ext`）
 ```
-q/k/v 先 permute 成 {embd_head, n_head_kv, n_tokens, n_stream}
+q/k/v 先 permute 成 {embd_head, n_tokens, n_head_kv, n_stream}
   -> ggml_flash_attn_ext(q, k, v, kq_mask, kq_scale, alibi, soft_cap)
   -> reshape 回 {n_embd_head*n_head, n_tokens}
 ```
@@ -306,6 +370,27 @@ out = O / l
 ```
 
 每一步只用当前块的信息 + 三个累计量，所以整张 `[L, L]` 分数矩阵从头到尾不需要物化。SRAM 里只需要放 `[Bq, Bk]` 的小块。
+
+把「三个累计量如何跨块演进」画成时序图（以上面 4 个 key 分 2 块的例子为准）：
+
+```mermaid
+flowchart LR
+    subgraph B1["块 1: s=2,6"]
+        M1["m_b=6"] --> N1["m_new=max(-inf,6)=6"]
+        N1 --> A1["alpha=exp(-inf-6)=0"]
+        A1 --> O1["O=[0.183,10]<br/>l=1.0183"]
+    end
+    subgraph B2["块 2: s=8,3"]
+        M2["m_b=8"] --> N2["m_new=max(6,8)=8"]
+        N2 --> A2["alpha=exp(6-8)=0.1353<br/>重缩放旧 O/l"]
+        A2 --> O2["O=[0.0248,1.353]<br/>l=0.1378"]
+        O2 --> ADD["累加本块<br/>O=[1.038,2.366]<br/>l=1.1445"]
+    end
+    O1 --> A2
+    ADD --> FIN["out=O/l=[0.907,2.067]"]
+```
+
+图中最关键的分叉是「`m_new` 是否变大」：块 1 时 `m` 从 `-inf` 初始化，旧累计为 0，缩放无意义；块 2 时 `m` 从 6 涨到 8，旧累计必须乘 `exp(6-8)` 才能和新块用同一把尺子。如果某块的 `m_b <= m`（分数没创新高），`alpha=1`，旧累计不动，直接加本块贡献——这就是循环里 `if (s > M)` 那个分支的另一种情况。
 
 ### 手算例子：1 个 query 对 4 个 key，分两块
 
@@ -435,6 +520,39 @@ S = S*ms + vs;                            // l 也按同样因子缩，再加本
 ## GQA 下的 K/V 头共享
 
 Grouped Query Attention（GQA）和 Multi-Query Attention（MQA）让 K/V 的头数 `n_head_kv` 少于 Q 的头数 `n_head`（如 Llama-3-70B：`n_head=64, n_head_kv=8`，每 8 个 query 头共享 1 组 K/V 头）。好处是 KV cache 显存直接砍到 `n_head_kv / n_head`。
+
+### 头映射的具体数字
+
+记广播倍数 `r2 = n_head / n_head_kv`（内核里就叫这个名字）。映射规则只有一条：**query 头 `i` 使用 KV 头 `i / r2`（整除）**。
+
+以 `n_head = 8, n_head_kv = 2`（`r2 = 4`）为例：
+
+| query 头 i | `i / r2` | 使用的 KV 头 | 该 KV 头的 K 向量 |
+|---|---|---|---|
+| 0 | 0 | KV 0 | `K[:, 0, :]` |
+| 1 | 0 | KV 0 | 同上 |
+| 2 | 0 | KV 0 | 同上 |
+| 3 | 0 | KV 0 | 同上 |
+| 4 | 1 | KV 1 | `K[:, 1, :]` |
+| 5 | 1 | KV 1 | 同上 |
+| 6 | 1 | KV 1 | 同上 |
+| 7 | 1 | KV 1 | 同上 |
+
+Llama-3-70B 的真实配置（`r2 = 64/8 = 8`）：`q0..q7 -> kv0`，`q8..q15 -> kv1`，...，`q56..q63 -> kv7`。注意 `n_head % n_head_kv != 0` 时无法均分，所以 GQA 模型都保证能整除（`ggml_can_mul_mat` 里 `ne[2] % t0->ne[2] == 0` 是硬断言）。
+
+MQA 是 GQA 的极端：`n_head_kv = 1`，所有 query 头共用同一组 K/V（`r2 = n_head`）。
+
+显存账（单层、单 token、K 和 V 都是 F16）：
+
+```
+每 token 每层 KV 字节 = 2(K,V) * n_head_kv * n_embd_head * 2 字节
+Llama-3-70B: 2 * 8 * 128 * 2 = 4096 B = 4 KB
+80 层:      4 KB * 80 = 320 KB/token
+8192 token: 327,680 B * 8192 = 2.68 GB (约 2.5 GiB)
+若不做 GQA（n_head_kv=64）: 2.68 GB * 8 = 21.5 GB    <- 直接决定能不能单卡放下
+```
+
+这就是为什么长上下文模型几乎都选 GQA：省下的不是算力，而是 KV cache 的常驻显存。
 
 ### 图里没有显式的 repeat 操作
 
