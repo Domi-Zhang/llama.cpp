@@ -1,0 +1,23 @@
+learning-notes/00c-预备知识-机器学习与NLP思想.md
+  s_464794a38d4981::t_f91b117d05d93e 104,106-107
+learning-notes/02-精读-Attention构图.md
+  s_464794a38d4981::t_d1066624404f06 280
+  s_464794a38d4981::t_8e1e591bc1423f 600-643
+  s_464794a38d4981::t_4d5b105679ef4d 8
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "bff996dec91ebb017e277c94bc13e579a7775673",
+  "prompts": {},
+  "sessions": {
+    "s_464794a38d4981": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c914ae08-f233-4187-846d-5811c0bf5c28",
+        "model": "xing4.1-flash-preview"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    }
+  }
+}
