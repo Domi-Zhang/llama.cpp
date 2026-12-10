@@ -1,0 +1,80 @@
+learning-notes/00c-预备知识-机器学习与NLP思想.md
+  s_464794a38d4981::t_f5378562242b89 163-165,173-176,178-190
+  s_464794a38d4981::t_627e513a18d28a 142,145-146
+  s_464794a38d4981::t_70ac06bb1c3126 84,88,114,117,125,129,135,140-141,143,149-162
+  s_464794a38d4981::t_1cf1bca4dd218a 148,170
+  s_464794a38d4981::t_c90e38368cfc4d 85-87
+  s_464794a38d4981::t_28a1274bfb37f4 111-113
+  s_464794a38d4981::t_831dc967c083d6 115-116
+  s_464794a38d4981::t_63da5deedcfaf5 118-120,122-124
+  s_464794a38d4981::t_cc2dece310c0e0 126-128
+  s_464794a38d4981::t_26a75f19d060a3 130-134
+  s_464794a38d4981::t_7c099edba61aed 136-139
+  s_464794a38d4981::t_3b59f66f6b17bc 144
+  s_464794a38d4981::t_a78b0e9f7d0352 147
+  s_464794a38d4981::t_18e9ef0af6fa93 166-169
+  s_464794a38d4981::t_4840e2b9f50778 171-172
+  s_464794a38d4981::t_4b68f3fc326ee6 177
+  s_464794a38d4981::t_cb9414d6b74fb2 110,121,282-284,306
+learning-notes/15-Transformer论文与llama.cpp实现对照.md
+  s_464794a38d4981::t_0c004e28bcd9e5 84
+  s_464794a38d4981::t_680cf7bff6a42e 329-332,334-337
+learning-notes/09b-精读-CPU后端内核.md
+  s_464794a38d4981::t_999cfda8a36f46 202-256
+  s_464794a38d4981::t_2104452995a706 260-275,289,295,321
+  s_464794a38d4981::t_6b8530a68fed2e 200-201
+  s_464794a38d4981::t_b15735e70b7e51 257-259
+  s_464794a38d4981::t_a11549a75b547c 276-278,286-288
+  s_464794a38d4981::t_579b30c522bcf6 290-294
+  s_464794a38d4981::t_9d98c69d6743f1 296-298,318-320
+  s_464794a38d4981::t_dc73bec3d33ee7 322-324
+  s_464794a38d4981::t_5d66a0e6ef719a 279-285,299-317,325-335,349,355
+learning-notes/README.md
+  s_464794a38d4981::t_1f0182fc08db95 7
+  s_464794a38d4981::t_b4abc1a3d74ba9 59-66
+  s_464794a38d4981::t_e84cf782f80146 47
+learning-notes/00d-预备知识-工程与系统.md
+  s_e1cdbc1d960c8c::t_aa87a83d828fdd 38-39,44-55
+  s_e1cdbc1d960c8c::t_78e0473d31191d 67
+  s_e1cdbc1d960c8c::t_680e035d36422b 56
+learning-notes/00b-预备知识-数学与信息论.md
+  s_464794a38d4981::t_0bc2470934af4a 237-239
+learning-notes/01-精读-LLaMA解码器构图.md
+  s_464794a38d4981::t_652d91b26788f8 54-64,78-80,82-86,90-92,141-147,157-164,206-209,225-231
+learning-notes/02-精读-Attention构图.md
+  s_464794a38d4981::t_b59ec1c17e3e17 35-42,95-98,326,328-336
+learning-notes/03-精读-MoE-FFN构图.md
+  s_464794a38d4981::t_7427439136b93c 72-85
+learning-notes/05-精读-采样器体系.md
+  s_464794a38d4981::t_ccaf8993c2d7c4 232-234,549-551
+learning-notes/11-精读-词表与Tokenizer.md
+  s_464794a38d4981::t_cbb4c44aee386b 246-260
+learning-notes/17-精读-LoRA与适配器.md
+  s_464794a38d4981::t_66a937d610e79f 14-16
+learning-notes/20-精读-嵌入与重排.md
+  s_464794a38d4981::t_be98de9aff87d3 53-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.14",
+  "base_commit_sha": "b2f985bc4751c9533f54ad515c77ee0429ef2442",
+  "prompts": {},
+  "sessions": {
+    "s_464794a38d4981": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c914ae08-f233-4187-846d-5811c0bf5c28",
+        "model": "xing4.1-flash-preview"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    },
+    "s_e1cdbc1d960c8c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5be2e08f-315f-49d0-ae63-d8282fd588e9",
+        "model": "xing4.1-flash-preview"
+      },
+      "human_author": "zhangnf <znfsky@hotmail.com>"
+    }
+  }
+}
