@@ -243,26 +243,21 @@ llama_tokenize(model, text, ...)
 
 假设 LLaMA-3 词表、`add_special=true`、`parse_special=true`；该 pre 类型 `ignore_merges=true`、`add_bos=true`、`add_eos=false`（`src/llama-vocab.cpp:2093-2123`）。输入 20 字节：`你好<|im_end|>🌍`（`你好` 占 0..6，`<|im_end|>` 占 6..16，`🌍` 占 16..20）。
 
-```
-raw_text="你好<|im_end|>🌍"
-  |
-  v impl::tokenize :3279  fragment_buffer=[RAW(0,6)]
-  v tokenizer_st_partition :3116  # cache_special_tokens 按长度降序匹配
-fragments = [ RAW(0,6)="你好" | TOKEN(128009) | RAW(16,4)="🌍" ]
-  |
-  +-- RAW "你好" --> llm_tokenizer_bpe_session::tokenize :597
-  |     unicode_regex_split :1216 -> ["你好"]   # LLaMA3 正则 :283-290, \p{L}+
-  |     byte_encode -> 6 个字节符号
-  |     BPE merge :635-667 + add_new_bigram :720
-  |        词表有 "你好" -> 1 个 id；否则拆 "你"+"好"
-  |     => [ID_你好]
-  +-- TOKEN --> session->append :3376 => 128009
-  +-- RAW "🌍" --> 正则 -> ["🌍"] -> byte_encode 成 4 个符号
-        merge 无 rank，查表 :693 返回 NULL -> byte fallback :695-711
-        text_to_token(单字节) => 4 个字节 token
-  |
-  v append_eos :573 不加（add_eos=false）
-output = [128000(BOS), ID_你好, 128009, ID_🌍0..ID_🌍3]
+```mermaid
+flowchart TD
+    RAW["raw_text<br/>你好 + 特殊标记 + emoji"] --> TK["impl::tokenize :3279<br/>fragment_buffer = RAW(0,6)"]
+    TK --> PART["tokenizer_st_partition :3116<br/>cache_special_tokens 按长度降序匹配"]
+    PART --> F1["RAW(0,6)=你好"]
+    PART --> F2["TOKEN(128009)"]
+    PART --> F3["RAW(16,4)=🌍"]
+    F1 --> BPE["bpe_session::tokenize :597<br/>正则切分 -> byte_encode<br/>-> merge / 整词查表"]
+    BPE --> I1["ID_你好"]
+    F2 --> I2["128009"]
+    F3 --> B2["byte fallback :695-711<br/>查表 NULL -> 单字节 token"]
+    B2 --> I3["ID_🌍0..3"]
+    I1 --> OUT["+ BOS（add_bos=true）<br/>output = [128000, ID_你好, 128009, ID_🌍0..3]"]
+    I2 --> OUT
+    I3 --> OUT
 ```
 
 说明：128000/128009 是 LLaMA-3 约定的 BOS 与 `<|im_end|>` id；`ID_你好`、`ID_🌍` 由具体 GGUF 词表决定，这里用占位。若 `parse_special=false`，CONTROL 类特殊 token 会被跳过（:3122-3124），`<|im_end|>` 留在 RAW 文本里按普通文本切分。

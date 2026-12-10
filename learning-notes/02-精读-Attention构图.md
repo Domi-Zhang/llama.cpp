@@ -32,12 +32,14 @@ ggml_tensor * build_attn_mha(
 
 设某头：`d = n_embd_head`（头维），`L = n_tokens`（序列长）。Q/K/V 都是 `[L, d]`，掩码 `M` 是 `[L, L]`（值待定）。
 
-```
-s_ij   = (Q·K^T)_ij / sqrt(d)        // 分数，缩放 1/sqrt(d_k)
-p_ij   = s_ij + M_ij                  // 加掩码：允许的位置 M_ij=0，禁止的位置 M_ij=-inf
-alpha  = softmax(p, 沿 j 轴)          // 每行(对 j)做 softmax，得到注意力权重
-out_i  = Sum_j alpha_ij * V_j         // 用权重对 V 加权求和
-```
+$$
+s_{ij} = \frac{(QK^\top)_{ij}}{\sqrt{d}}, \qquad
+p_{ij} = s_{ij} + M_{ij}, \qquad
+\alpha_{ij} = \mathrm{softmax}_j(p), \qquad
+\mathrm{out}_i = \sum_j \alpha_{ij} V_j
+$$
+
+其中 $M_{ij}=0$ 表示允许 attend（掩码），$-\infty$ 表示禁止。
 
 softmax 的定义是 `softmax(x)_i = exp(x_i) / Sum_j exp(x_j)`。整个注意力就是「打分 -> 归一化 -> 加权」三步。下面先看一个朴素实现的麻烦。
 
@@ -90,10 +92,10 @@ s = [[140,320],[320,640]]      形状 [2,2]，d=3 没了
 
 把每个 `x_i` 都减去本行最大值 `m = max_j x_j` 再做 exp：
 
-```
-m       = max_j x_j
-softmax(x)_i = exp(x_i - m) / Sum_j exp(x_j - m)
-```
+$$
+m = \max_j x_j, \qquad
+\mathrm{softmax}(x)_i = \frac{\exp(x_i - m)}{\sum_j \exp(x_j - m)}
+$$
 
 数学上等价（分子分母同乘 `exp(-m)`），但数值上：
 - 最大的那项变成 `exp(0) = 1`，其余都是 `exp(负数) <= 1`。
@@ -321,15 +323,17 @@ Flash 想分块：一次只读一小块 K、V 进 SRAM，算完一块丢掉再�
 
 ### 关键观察：max 和 sum 可以「增量合并」
 
-设整行分数分成两块：`x = [x_1, x_2]`（`x_1` 是第一块的分数向量，`x_2` 是第二块）。整行 softmax 是：
+设整行分数分成两块 $x = [x_1, x_2]$，各块的 max 和 sum 为 $m_1, l_1$ 与 $m_2, l_2$：
 
-```
-m   = max(max(x_1), max(x_2))   = max(m_1, m_2)
-l   = Sum exp(x - m)
-    = Sum exp(x_1 - m) + Sum exp(x_2 - m)
-    = exp(m_1 - m) * Sum exp(x_1 - m_1)  +  exp(m_2 - m) * Sum exp(x_2 - m_2)
-    = exp(m_1 - m) * l_1  +  exp(m_2 - m) * l_2
-```
+$$
+m = \max(m_1, m_2)
+$$
+
+$$
+l = \sum \exp(x - m) = e^{m_1 - m}\, l_1 + e^{m_2 - m}\, l_2
+$$
+
+即「用 $e^{m_k - m}$ 把旧块的和重缩放到新基准，再相加」——$O$ 同理。
 
 其中 `m_1, l_1` 是只看第一块时的 max 和 sum，`m_2, l_2` 同理。也就是说：**已知两块各自的 `(m, l)`，可以用 `exp(m_old - m_new)` 把旧的 `l` 重缩放后再相加，得到合并后的 `l`**。`m` 就是两者的 max。
 

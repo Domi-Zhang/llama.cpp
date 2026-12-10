@@ -69,18 +69,20 @@ Mixtral 等模型不归一，直接用原 softmax 概率。
 
 ## 数据流（`ffn_moe_*` 命名对应图节点）
 
-```
-cur (归一化后的输入, [n_embd, n_tokens])
-  │
-  ├─ ① 路由器打分  logits = gate_inp·cur        -> [n_expert, n_tokens]
-  ├─ ② 门控激活    probs = softmax/sigmoid(logits)
-  ├─ ③ 选专家      selected = argsort_top_k(probs, n_expert_used)
-  │                   -> [n_expert_used, n_tokens]
-  ├─ ④ 取权重      weights = get_rows(probs, selected)
-  │                   -> [1, n_expert_used, n_tokens]
-  ├─ ⑤ 专家前向    (每个选中专家算 up·SiLU(gate·x)·down)
-  └─ ⑥ 加权合并    out = Σ weights[i] * expert_out[i]
-```
+记第 ⑥ 步的分摊形式：对 token $t$，第 $e$ 个专家的 FFN 输出记为 $f_e(x_t)$：
+
+$$
+\mathrm{out}_t = \sum_{e \in \mathrm{topk}_k(\mathrm{score}_t)} w_{t,e} \cdot f_e(x_t)
+$$
+
+其中 $\mathrm{score}_t = W_{gate} x_t$（路由器打分，见 ①），$w_{t,e}$ 取自 softmax/sigmoid 后的概率（可选再做 `norm_w` 归一或乘 `w_scale`）。对应图的六步：
+
+1. ① 路由器打分：`logits = gate_inp · cur`；
+2. ② 门控激活：`probs = softmax/sigmoid(logits)`；
+3. ③ 选专家：`selected = argsort_top_k(probs, k)`；
+4. ④ 取权重：`weights = get_rows(probs, selected)`；
+5. ⑤ 专家前向：每个选中专家算 `up·SiLU(gate·x)·down`；
+6. ⑥ 加权合并：按上式求和。
 
 ### 调用链
 

@@ -197,7 +197,142 @@ cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, ...);
 
 ---
 
-## 7. 常见坑
+## 7. 小算子与融合：RMSNorm 为例
+
+前面 §1-§4 都是「重算子」（mul_mat、mul_mat_id）。小算子（无矩阵乘的逐元素/norm 类）占图的节点数多但单次便宜，优化方式不同：**按 token 切分并行 + 与相邻算子融合，省中间张量访存**。以 `RMSNorm` 为例（教学版公式见 00c B2.5）。
+
+**公式**（本章实现对照的对象）：对 d 维向量 $x$（分量 $x_1 \ldots x_d$）：
+
+$$
+rms = \sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \varepsilon}, \qquad
+y_i = \frac{x_i}{rms} \cdot \gamma_i
+$$
+
+其中 `mean` 对 d 个分量求平均，$\varepsilon$ 防除零。融合路径等价的单趟形式：$y_i = x_i / \sqrt{\mathrm{mean}(x_i^2) + \varepsilon} \cdot \gamma_i$，对应 §7.3 内核里 `y[i00] = x[i00] * scale * w[i00]` 的 `scale = 1/\sqrt{\mathrm{mean}(x^2)+\varepsilon}`、$w = \gamma$。（渲染 LaTeX 需 MathJax/KaTeX 查看器，纯文本下可读为「rms = √(mean(x²)+ε)」。）
+
+### 7.1 构图表达：`build_norm` 拆成两个节点
+
+`llm_graph_context::build_norm`（`src/llama-graph.cpp:1154`）：
+
+```cpp
+case LLM_NORM_RMS:
+    cur = ggml_rms_norm(ctx0, cur, hparams.f_norm_rms_eps);  // 节点 1：RMS_NORM
+    ...
+if (mw) {
+    cur = ggml_mul(ctx0, cur, mw);                           // 节点 2：MUL（乘 gamma）
+}
+```
+
+图上是 `RMS_NORM(x, eps) -> MUL(中间张量, w)`。eps 不占节点输入，塞进 `op_params`。
+
+### 7.2 CPU 后端：按 token 切行，每个线程认领若干 token
+
+`ggml/src/ggml-cpu/ops.cpp:3757` 的 `ggml_compute_forward_rms_norm_f32`：
+
+```cpp
+for (i03...) for (i02...) {
+    for (int64_t i01 = ith; i01 < ne01; i01 += nth) {  // ith/nth = 线程分到的行
+        const float * x = ...;                          // 某 token 的 d 维向量
+        ggml_float sum = 0.0;
+        for (i00...) sum += x[i00] * x[i00];            // 求平方和（一遍）
+        const float scale = 1.0f/sqrtf(sum/ne00 + eps);
+        ...
+        memcpy(y, x, ne00 * sizeof(float));
+        ggml_vec_scale_f32(ne00, y, scale);             // SIMD 缩放
+    }
+}
+```
+
+- **并行轴是 `ne01`（token 维）**：token 之间零依赖，threadpool 直接分（§1），无 barrier。
+- **只支持 F32**（`assert(src0->nb[0] == sizeof(float))`）：下游 matmul 要求 F32，中间没必要存 f16。
+
+数值例子（`x=[3,-1,1,1]`，`eps=1e-6`，`n_threads=2`，4 个 token 每线程 2 个）：
+
+| token 行 | 每线程算的 | 平方和 sum | scale = 1/√(sum/4+ε) |
+|---|---|---|---|
+| token 0（线程 0） | `x=[3,-1,1,1]` | 12 | 1/√(3.000001) ≈ 0.57735 |
+| token 1（线程 0） | `x=[0,2,2,0]` | 8 | 1/√(2.000001) ≈ 0.70711 |
+| token 2（线程 1） | `x=[1,1,1,1]` | 4 | 1/√(1.000001) ≈ 0.99999 |
+| token 3（线程 1） | `x=[4,0,0,0]` | 16 | 1/√(4.000001) ≈ 0.50000 |
+
+每行都只读自己的向量、算自己的 scale、写自己的输出——**无跨 token 通信**，所以线程数可以开到物理核满。
+
+#### 两处实现细节：为什么平方和是标量循环、memcpy 在干什么
+
+**① 平方和循环为什么没用显式 SIMD**：它是一个**横向归约**（把 d 个乘积横向加成一个标量）。两个原因让 SIMD 收益天然很小：
+
+- **算术强度极低，整个算子访存受限**。算一笔账（d=4096）：每 token 大约读 x（算平方和）d 字节 + memcpy 读 x d 字节 + 写 y d 字节 ≈ 3d 字节，而计算量只有约 2d FLOP——算术强度 ≈ 0.67 FLOP/字节，远低于机器脊点。把求和循环 8 倍加速，总时间几乎不变，因为**字节量一个字都没少**。源码里的诚实的注释 `"TODO: optimize / worth switching to explicit SIMD?"` 说的就是这个判断：值得做，但收益上界就在访存瓶颈之下。
+- **累加器类型挡路**：`ggml_float sum` 在部分构建（macOS Accelerate 等）里是 `double`，标量 double 累加直接挡住朴素 SIMD 化；改成 float 累加会改变精度行为（平方和下溢/舍入漂移），需要专门验证。另外这个简单循环（无依赖链、独立乘加）编译器通常已经自动向量化，显式 SIMD 的边际收益比想象小。
+
+**② `memcpy(y, x, ne00 * sizeof(float))` 在干什么**：RMSNorm 输出是 `y_i = x_i * scale`——scale 是整行共用的一个标量，真正的 SIMD 乘法已经由 `ggml_vec_scale_f32` 承担（AVX2/NEON 各有实现）。memcpy 只是**先把 x 整体摆进 y 的布局**，让 vec_scale 有现成的连续输出缓冲可就地改：
+
+```
+memcpy(y, x, d * sizeof(float));   // y[i] = x[i]（整行原样拷贝 = "摆形状"）
+ggml_vec_scale_f32(d, y, scale);   // y[i] *= scale（就地 SIMD 缩放）
+```
+
+两步等价于一句 `y[i] = x[i]*scale`，拆成「向量拷贝 + SIMD 缩放」两个都极快的原语。融合路径（§7.3）不需要 memcpy：一趟写完 `y[i] = x[i]*scale*w[i]`，y 是最终产物；非融合路径的 y 是下游 `MUL(w)` 节点的输入张量，必须独立物化。先物化再缩放，就是让「逐元素乘」也能走 SIMD 原语。
+
+### 7.3 融合：把 RMS_NORM + MUL 合成一趟，不落中间张量
+
+计算时 CPU 后端检查相邻节点（`ggml/src/ggml-cpu/ggml-cpu.c:2984`）：
+
+```cpp
+if (node->op == GGML_OP_RMS_NORM) {
+    const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+        // 校验：都 F32、w 连续、ne[0] 一致
+        ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
+        return 1;   // 调度器跳过 1 个节点
+    }
+}
+```
+
+融合内核（`ops.cpp:3785-3800` 的模板分支）把两趟合成一趟：
+
+```cpp
+for (i00...) y[i00] = x[i00] * scale * w[i00];   // 读 x、算 scale、乘 w、写 y
+```
+
+**省的是什么（访存账）**：设 `d=n_embd=4096`、`L=n_tokens=512`、F32：
+
+| 路径 | 中间张量 | 读 x | 写中间 | 读中间 | 写 y | 读 w |
+|---|---|---|---|---|---|---|
+| 非融合 | `{4096,512}` 存在 | 8 MB | 8 MB | 8 MB | 8 MB | 8 MB |
+| 融合 | 无中间张量 | 8 MB | - | - | 8 MB | 8 MB |
+
+每层省 16 MB（一次写 + 一次读），80 层省 1.28 GB 的访存带宽。norm 本身算力可忽略，但**图里节点多、每次又是纯访存**，削平读写就赢了。CUDA 侧同款决策在 `ggml/src/ggml-cuda/ggml-cuda.cu:3679`（校验）和 `:4197-4207`（派发，`RMS_NORM+MUL` 还能再吞一个 `ADD`）。
+
+```mermaid
+flowchart LR
+    subgraph 非融合
+        X1["x"] --> RN["RMS_NORM"]
+        RN --> M["MUL(w)"]
+        M --> Y1["y"]
+        RN -.->|"中间张量 {d,L}"| MEM["内存 8MB"]
+        M -.-> MEM
+    end
+    subgraph 融合
+        X2["x"] --> F["RMS_NORM+MUL 单趟kernel<br/>y=x*scale*w"]
+        F --> Y2["y"]
+    end
+    X1 -.->|"同样的输入"| X2
+    Y1 -.->|"同样的输出"| Y2
+```
+
+### 7.4 小算子优化的通用套路
+
+| 手段 | 适用 | 例子 |
+|---|---|---|
+| 按 token/行切分（线程零依赖） | 逐元素、norm 类 | RMSNorm、SiLU、clamp |
+| 与相邻算子融合（省中间张量） | norm+权重、norm+bias | `RMS_NORM+MUL`、`RMS_NORM+MUL+ADD`、rope+view+set_rows |
+| 不物化中间张量 | 内核内直接算 | 融合 kernel 内部写 y，不写中间 |
+
+一句话：**小算子不值得单独优化，但值得把旁边的访存削平**。
+
+---
+
+## 8. 常见坑
 
 | 现象 | 原因 | 定位 |
 |------|------|------|
@@ -211,7 +346,7 @@ cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, ...);
 
 ---
 
-## 8. 学习路径
+## 9. 学习路径
 
 1. 用 `--threads 4` 跑一个小模型，开 `LLAMA_LOG_DEBUG` 观察每层耗时；
 2. 对照 §2 的表，确认你模型的量化类型对应哪种 `vec_dot_type`；

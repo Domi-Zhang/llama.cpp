@@ -51,14 +51,17 @@ inp_embd (token embedded)  inp_pos (位置)  inp_attn (KV cache 相关 mask/pos)
 
 数学上，一个 LLaMA 层可以写成：
 
-```
-# 自注意力子层
-h_attn = x + W_o * Attn(RoPE(W_q * RMSNorm(x; γ_1)),
-                        RoPE(W_k * RMSNorm(x; γ_1)),
-                        W_v * RMSNorm(x; γ_1))
-# FFN 子层
-h_out  = h_attn + W_down * ( SiLU(W_gate * RMSNorm(h_attn; γ_2)) ⊙ W_up * RMSNorm(h_attn; γ_2) )
-```
+自注意力子层：
+
+$$
+h_{attn} = x + W_o \cdot \mathrm{Attn}\big(\mathrm{RoPE}(W_q \cdot \mathrm{RMSNorm}(x;\gamma_1)),\ \mathrm{RoPE}(W_k \cdot \mathrm{RMSNorm}(x;\gamma_1)),\ W_v \cdot \mathrm{RMSNorm}(x;\gamma_1)\big)
+$$
+
+FFN 子层：
+
+$$
+h_{out} = h_{attn} + W_{down} \cdot \Big(\mathrm{SiLU}(W_{gate} \cdot \mathrm{RMSNorm}(h_{attn};\gamma_2)) \odot W_{up} \cdot \mathrm{RMSNorm}(h_{attn};\gamma_2)\Big)
+$$
 
 其中 `RMSNorm(x; γ) = γ * x / sqrt(mean(x_i^2) + eps)`，`Attn` 是带因果 mask 的多头注意力，`⊙` 是逐元素乘。下面三件事（RMSNorm / SwiGLU / 残差）是初学者最容易卡住的点，先单独讲透，再回到代码。
 
@@ -72,18 +75,21 @@ h_out  = h_attn + W_down * ( SiLU(W_gate * RMSNorm(h_attn; γ_2)) ⊙ W_up * RMS
 
 给定向量 `x = (x_1, ..., x_d)`，权重 `γ = (γ_1, ..., γ_d)`，稳定常量 `eps`：
 
-```
-rms(x) = sqrt( (1/d) * Σ_{i=1..d} x_i^2 + eps )
+$$
+rms(x) = \sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \varepsilon}
+$$
 
-RMSNorm(x; γ) = γ * x / rms(x)
-            = (γ_1 * x_1 / rms, ..., γ_d * x_d / rms)
-```
+$$
+\mathrm{RMSNorm}(x;\gamma) = \gamma \cdot \frac{x}{rms(x)}
+= \left(\frac{\gamma_1 x_1}{rms}, \ldots, \frac{\gamma_d x_d}{rms}
+\right)
+$$
 
 分量形式：
 
-```
-y_i = γ_i * x_i / sqrt( (1/d) * Σ_j x_j^2 + eps )
-```
+$$
+y_i = \frac{\gamma_i \cdot x_i}{\sqrt{\frac{1}{d}\sum_{j=1}^{d} x_j^2 + \varepsilon}}
+$$
 
 关键观察：`rms(x)` 是个**标量**（一个 token 一个值），所有维度共享，所以归一化只需一次「求平方和 + 一次 sqrt + 一次除法」。这与 LayerNorm 不同。
 
@@ -132,12 +138,13 @@ RMSNorm:   (0.735, 0.980, 1.225) vs (0.885, 0.996, 1.106)   # 不同：偏移被
 
 手算验证（沿用 `x = (3,4,5)`，`rms ≈ 4.08`，`1/rms ≈ 0.245`）：
 
-```
-y = (0.735, 0.980, 1.225)
-  比例 0.735:0.980:1.225 = 3:4:5        # 形状保留
-  均值 ≈ 0.98 > 0                       # 偏移保留（没被归零）
-  rms(y) = sqrt((0.735²+0.980²+1.225²)/3) = 1   # 能量归一
-```
+$$
+y = (0.735,\ 0.980,\ 1.225)
+$$
+
+- 比例 $0.735:0.980:1.225 = 3:4:5$ → 形状保留
+- 均值 $\approx 0.98 > 0$ → 偏移保留（没被归零）
+- $rms(y) = \sqrt{(0.735^2 + 0.980^2 + 1.225^2)/3} = 1$ → 能量归一
 
 几何视角：把 `x` 看成 d 维空间的一个点，RMSNorm = 把这个点**沿径向缩放到「半径 √d 的球面」上**（方向不变、只改到球心的距离）。球心没动，偏移自然保留；而 LayerNorm 是**先把球心平移到数据中心（去均值）再缩放**，所以偏移被去掉。
 
@@ -147,11 +154,14 @@ y = (0.735, 0.980, 1.225)
 
 LayerNorm 公式（标准版）：
 
-```
-μ = (1/d) Σ x_i
-σ^2 = (1/d) Σ (x_i - μ)^2
-LayerNorm(x; γ, β) = γ * (x - μ) / sqrt(σ^2 + eps) + β
-```
+$$
+\mu = \frac{1}{d}\sum_{i} x_i, \qquad
+\sigma^2 = \frac{1}{d}\sum_{i}(x_i - \mu)^2
+$$
+
+$$
+\mathrm{LayerNorm}(x;\gamma,\beta) = \gamma \cdot \frac{x - \mu}{\sqrt{\sigma^2 + \varepsilon}} + \beta
+$$
 
 差异：
 
@@ -193,10 +203,10 @@ ggml_tensor * llm_graph_context::build_norm(...) {
 
 #### SiLU 定义
 
-```
-sigmoid(z) = 1 / (1 + exp(-z))
-SiLU(z)    = z * sigmoid(z)            # 也叫 Swish
-```
+$$
+\mathrm{sigmoid}(z) = \frac{1}{1 + e^{-z}}, \qquad
+\mathrm{SiLU}(z) = z \cdot \mathrm{sigmoid}(z) \quad \text{（也叫 Swish）}
+$$
 
 #### SiLU 数值例子
 
@@ -212,12 +222,13 @@ SiLU(z)    = z * sigmoid(z)            # 也叫 Swish
 
 LLaMA 的 FFN 用「门控 + SiLU」结构：
 
-```
-h_up   = W_up   * x          # 升维到 n_ff
-h_gate = W_gate * x          # 升维到 n_ff（另一条投影，称为「门」）
-h_mid  = SiLU(h_gate) ⊙ h_up   # 逐元素：门控的 SiLU 与 up 的结果相乘
-h_out  = W_down * h_mid        # 降维回 n_embd
-```
+$$
+h_{up} = W_{up} \cdot x \qquad h_{gate} = W_{gate} \cdot x \quad \text{（升维到 } n_{ff}\text{，门投影）}
+$$
+
+$$
+h_{mid} = \mathrm{SiLU}(h_{gate}) \odot h_{up} \qquad h_{out} = W_{down} \cdot h_{mid} \quad \text{（降维回 } n_{embd}\text{）}
+$$
 
 #### SwiGLU 数值例子（n\_ff=2，单个 token）
 
