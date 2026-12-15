@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>05 采样器链：temperature / top-k / top-p / 抽签</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; padding: 20px 24px 40px; background: #fafafa; color: #222;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  p { line-height: 1.7; margin: 6px 0; color: #333; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { margin: 0; }
+  .intro { max-width: 1000px; }
+  .controls { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin: 14px 0; }
+  button {
+    font-size: 13px; padding: 6px 14px; border: 1px solid #bbb; border-radius: 6px;
+    background: #fff; cursor: pointer;
+  }
+  button:hover { background: #f0f0f0; }
+  button.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .controls label { font-size: 12px; color: #444; display: flex; align-items: center; gap: 6px; }
+  .controls input[type=range] { width: 110px; }
+  .controls .val { font-family: "SF Mono", Consolas, Menlo, monospace; color: #2b6cb0; width: 42px; }
+  .stagebar {
+    max-width: 1000px; background: #eef4fb; border: 1px solid #c9dcf3; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; color: #234; margin-bottom: 14px;
+  }
+  .chain { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+  .node {
+    font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 12px;
+    border: 1px solid #ccc; border-radius: 6px; padding: 5px 10px; background: #fff; cursor: pointer;
+  }
+  .node.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .node small { opacity: .7; font-size: 10px; }
+  .arrow { color: #999; font-size: 12px; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 14px 16px; }
+  .main { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+  .bars { min-width: 520px; flex: 1; }
+  .barrow { display: flex; align-items: center; gap: 10px; margin: 8px 0; font-size: 12px; }
+  .barrow .name { width: 64px; font-family: "SF Mono", Consolas, Menlo, monospace; }
+  .barrow .track { flex: 1; height: 26px; background: #f3f3f3; border-radius: 5px; overflow: hidden; position: relative; }
+  .barrow .fill { height: 100%; background: #2b6cb0; transition: width .35s, background .35s; }
+  .barrow .num { width: 190px; font-family: "SF Mono", Consolas, Menlo, monospace; color: #333; }
+  .barrow.dropped .fill { background: #ccc; }
+  .barrow.dropped .name, .barrow.dropped .num { color: #999; }
+  .barrow.chosen .track { outline: 2px solid #e15759; outline-offset: 2px; }
+  .cumwrap { margin-top: 12px; }
+  .cumtitle { font-size: 12px; color: #666; margin-bottom: 4px; }
+  .cum { height: 22px; display: flex; border-radius: 4px; overflow: visible; position: relative; background: #f3f3f3; margin-bottom: 18px; }
+  .cum .seg { height: 22px; flex: 0 0 auto; }
+  .cum .pt { position: absolute; top: -4px; width: 2px; height: 30px; background: #e15759; }
+  .cum .ptlabel { position: absolute; top: 24px; font-size: 10px; color: #e15759; transform: translateX(-50%); }
+
+  table { border-collapse: collapse; font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 12px; }
+  th, td { border: 1px solid #e2e2e2; padding: 5px 10px; text-align: center; }
+  th { background: #f5f5f5; color: #555; }
+  td.dim { color: #bbb; }
+  td.cut { background: #fbe9e7; }
+  td.keep { background: #eef4fb; }
+
+  .samplebox { margin-top: 12px; font-size: 13px; min-height: 46px; }
+  .samplebox b { color: #e15759; }
+
+  .code-grid { display: flex; gap: 16px; flex-wrap: wrap; max-width: 1120px; margin-top: 18px; }
+  .code-box {
+    background: #1e1e1e; color: #d4d4d4; font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.6; border-radius: 8px; padding: 12px 14px;
+    flex: 1; min-width: 460px; overflow-x: auto; white-space: pre;
+  }
+  .code-box .cm { color: #6a9955; }
+  .code-box .kw { color: #569cd6; }
+  .code-box .ty { color: #4ec9b0; }
+  .code-box .num { color: #b5cea8; }
+</style>
+</head>
+<body>
+
+<h1>05 采样器链：top_k -&gt; top_p -&gt; temperature -&gt; 抽签</h1>
+<div class="intro">
+  <p>
+    logits = <code>[5.0, 4.0, 3.0, 1.0]</code>（token A/B/C/D）。按 common 默认链的顺序（logit 域过滤 -&gt; 概率域过滤 -&gt; 温度 -&gt; dist）：
+    <code>top_k</code> 先砍 logit，<code>top_p</code> 在 T=1 的概率上按累积概率截断，<code>temperature</code> 最后对存活 logit 除以 T 再 softmax，<code>dist</code> 按最终概率抽签。
+    数值与笔记 <code>05-精读-采样器体系.md</code> §7 的例子一致。
+  </p>
+  <p class="note" style="font-size:12px;color:#777">拖动下面的滑块改 k / p / T，概率条和表格会实时更新；「抽一次」用 Math.random 演示按概率抽签。</p>
+</div>
+
+<div class="controls">
+  <button id="playBtn" class="on">播放</button>
+  <button id="resetBtn">重置</button>
+  <button id="drawBtn">抽一次</button>
+  <label>top_k <input type="range" id="kSlider" min="1" max="4" value="2"><span class="val" id="kVal">2</span></label>
+  <label>top_p <input type="range" id="pSlider" min="0.50" max="1.00" step="0.05" value="0.90"><span class="val" id="pVal">0.90</span></label>
+  <label>T <input type="range" id="tSlider" min="0.2" max="2" step="0.1" value="1.0"><span class="val" id="tVal">1.0</span></label>
+</div>
+
+<div class="stagebar" id="stagebar"></div>
+
+<div class="chain" id="chain">
+  <div class="node" data-stage="0">logits<small> [5,4,3,1]</small></div>
+  <span class="arrow">-&gt;</span>
+  <div class="node" data-stage="1">top_k<small> k=2</small></div>
+  <span class="arrow">-&gt;</span>
+  <div class="node" data-stage="2">top_p<small> p=0.90</small></div>
+  <span class="arrow">-&gt;</span>
+  <div class="node" data-stage="3">temp<small> T=1.0</small></div>
+  <span class="arrow">-&gt;</span>
+  <div class="node" data-stage="4">dist<small> 抽签</small></div>
+</div>
+
+<div class="main">
+  <div class="card bars">
+    <div id="bars"></div>
+    <div class="cumwrap" id="cumwrap">
+      <div class="cumtitle" id="cumtitle"></div>
+      <div class="cum" id="cum"></div>
+    </div>
+    <div class="samplebox" id="samplebox"></div>
+  </div>
+  <div class="card" style="flex:1;min-width:320px">
+    <div style="font-size:12px;color:#555;margin-bottom:6px">各阶段数值（丢弃的候选显示 drop）</div>
+    <table id="tab">
+      <thead>
+        <tr><th>token</th><th>logit</th><th>top_k 后 p</th><th>top_p 后 p</th><th>最终 p（/T）</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div style="font-size:12px;color:#777;margin-top:8px" id="cutinfo"></div>
+  </div>
+</div>
+
+<div class="code-grid">
+  <div class="code-box"><span class="cm">// 默认链（common/common.h:247 的顺序，sampling.cpp:187 组装）</span>
+penalties -&gt; dry -&gt; top_n_sigma -&gt; top_k -&gt; typical
+  -&gt; top_p -&gt; min_p -&gt; xtc -&gt; temperature -&gt; dist
+<span class="cm">// 本页只演示其中 4 个：top_k / top_p / temperature / dist</span>
+
+<span class="cm">// 链的 apply 依次就地改 cur_p（src/llama-sampler.cpp）</span>
+llama_sampler_chain_apply        <span class="cm">// :642</span>
+llama_sampler_top_k_apply        <span class="cm">// :1257 -&gt; impl :317</span>
+llama_sampler_top_p_apply        <span class="cm">// :1351</span>
+llama_sampler_temp_impl          <span class="cm">// :265（apply :1810）</span>
+llama_sampler_dist_apply         <span class="cm">// :1036</span></div>
+  <div class="code-box"><span class="cm">// 各步公式</span>
+<span class="cm">// top_k: partial_sort 取前 k, cur_p-&gt;size = k</span>
+<span class="cm">// top_p: softmax(T=1) -&gt; 按 p 降序累积,</span>
+<span class="cm">//        cum_sum &gt;= p &amp;&amp; i+1 &gt;= min_keep 处截断</span>
+<span class="cm">// temp : logit[i] /= T   （就地，不重算 p）</span>
+<span class="cm">// dist : 再 softmax -&gt; cumsum -&gt; 用 r ~ U(0,1) 抽</span>
+
+<span class="cm">// 注意本页顺序：top_p 用的是 T=1 的 p，</span>
+<span class="cm">// 温度在 top_p 之后才作用，所以最终 p</span>
+<span class="cm">// 是 softmax(存活 logit / T)。</span></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOK = [
+    { name: 'A', logit: 5.0 },
+    { name: 'B', logit: 4.0 },
+    { name: 'C', logit: 3.0 },
+    { name: 'D', logit: 1.0 }
+  ];
+  var cfg = { k: 2, p: 0.90, T: 1.0 };
+  var stage = 0;
+  var playing = false;
+  var timers = [];
+  var chosen = -1;
+  var sampleR = -1;
+
+  var COLORS = ['#2b6cb0', '#4e79a7', '#59a14f', '#9db8d2'];
+
+  function fmt(x, d) {
+    if (!isFinite(x)) return 'drop';
+    return x.toFixed(d === undefined ? 4 : d);
+  }
+
+  function softmax(logits) {
+    var m = Math.max.apply(null, logits.filter(isFinite));
+    var ex = logits.map(function (l) { return isFinite(l) ? Math.exp(l - m) : 0; });
+    var s = ex.reduce(function (a, b) { return a + b; }, 0);
+    return ex.map(function (e) { return e / s; });
+  }
+
+  function orderDesc() {
+    var idx = [0, 1, 2, 3];
+    idx.sort(function (a, b) { return TOK[b].logit - TOK[a].logit; });
+    return idx;
+  }
+
+  function compute() {
+    var order, i;
+    var keepK = {}, keepP = {}, keptK = [], keptP = [];
+    order = orderDesc();
+
+    for (i = 0; i < cfg.k && i < order.length; i++) {
+      keepK[order[i]] = true;
+      keptK.push(order[i]);
+    }
+
+    var keptLogits = keptK.map(function (idx) { return TOK[idx].logit; });
+    var pK = softmax(keptLogits);
+    var pKmap = {};
+    keptK.forEach(function (idx, r) { pKmap[idx] = pK[r]; });
+
+    var cum = 0;
+    var minKeep = 1;
+    for (i = 0; i < keptK.length; i++) {
+      var idx2 = keptK[i];
+      cum += pKmap[idx2];
+      keepP[idx2] = true;
+      keptP.push(idx2);
+      if (cum >= cfg.p && i + 1 >= minKeep) break;
+    }
+
+    var keptLogitsP = keptP.map(function (idx) { return TOK[idx].logit; });
+    var pP = softmax(keptLogitsP);
+    var pPmap = {};
+    keptP.forEach(function (idx, r) { pPmap[idx] = pP[r]; });
+
+    var finalLogits = keptP.map(function (idx) { return TOK[idx].logit / cfg.T; });
+    var pF = softmax(finalLogits);
+    var pFmap = {};
+    keptP.forEach(function (idx, r) { pFmap[idx] = pF[r]; });
+
+    var baseP = softmax(TOK.map(function (t) { return t.logit; }));
+
+    return {
+      order: order,
+      keepK: keepK, keepP: keepP,
+      keptK: keptK, keptP: keptP,
+      pKmap: pKmap, pPmap: pPmap, pFmap: pFmap,
+      baseP: baseP,
+      cutIdx: keptP.length
+    };
+  }
+
+  var state = compute();
+
+  var stageText = [
+    '阶段 1：原始 logits。先看 T=1 的参考分布（未做任何过滤）。',
+    '阶段 2：top_k 截断。按 logit 取前 k 个，其余候选丢弃；概率在存活者上重新归一化。',
+    '阶段 3：top_p（nucleus）。在 T=1 的概率上按降序累积，首次达到 p 处停止；这里是重新归一化后的概率。',
+    '阶段 4：temperature。存活 logit 除以 T 后重新 softmax；T<1 更尖、T>1 更平。',
+    '阶段 5：dist 抽签。在 [0,1) 取 r，沿累积概率找到落在哪个 token 的区间。'
+  ];
+
+  var barsEl = document.getElementById('bars');
+  var cumEl = document.getElementById('cum');
+  var cumWrap = document.getElementById('cumwrap');
+  var cumTitle = document.getElementById('cumtitle');
+  var sampleBox = document.getElementById('samplebox');
+  var stagebar = document.getElementById('stagebar');
+  var tbody = document.querySelector('#tab tbody');
+  var cutinfo = document.getElementById('cutinfo');
+
+  function buildBars() {
+    var html = '';
+    for (var i = 0; i < TOK.length; i++) {
+      html += '<div class="barrow" data-i="' + i + '">' +
+        '<span class="name">' + TOK[i].name + '</span>' +
+        '<div class="track"><div class="fill" id="bf' + i + '" style="background:' + COLORS[i] + '"></div></div>' +
+        '<span class="num" id="bn' + i + '"></span>' +
+        '</div>';
+    }
+    barsEl.innerHTML = html;
+  }
+
+  function probsAtStage() {
+    if (stage === 0) {
+      return { probs: state.baseP, alive: { 0: true, 1: true, 2: true, 3: true }, label: 'T=1 参考概率' };
+    }
+    if (stage === 1) {
+      var p = [0, 0, 0, 0];
+      state.keptK.forEach(function (i) { p[i] = state.pKmap[i]; });
+      return { probs: p, alive: state.keepK, label: 'top_k 后（存活者上归一化）' };
+    }
+    if (stage === 2) {
+      var p2 = [0, 0, 0, 0];
+      state.keptP.forEach(function (i) { p2[i] = state.pPmap[i]; });
+      return { probs: p2, alive: state.keepP, label: 'top_p 后（存活者上归一化，T=1）' };
+    }
+    var p3 = [0, 0, 0, 0];
+    state.keptP.forEach(function (i) { p3[i] = state.pFmap[i]; });
+    return { probs: p3, alive: state.keepP, label: '最终概率（logit / T 后 softmax）' };
+  }
+
+  function render() {
+    stagebar.textContent = stageText[stage];
+    document.querySelectorAll('#chain .node').forEach(function (n) {
+      var s = Number(n.getAttribute('data-stage'));
+      n.classList.toggle('on', s === Math.min(stage, 4));
+    });
+    document.querySelector('#chain .node[data-stage="1"] small').textContent = ' k=' + cfg.k;
+    document.querySelector('#chain .node[data-stage="2"] small').textContent = ' p=' + cfg.p.toFixed(2);
+    document.querySelector('#chain .node[data-stage="3"] small').textContent = ' T=' + cfg.T.toFixed(1);
+
+    var cur = probsAtStage();
+    var maxP = Math.max.apply(null, cur.probs);
+
+    for (var i = 0; i < TOK.length; i++) {
+      var row = barsEl.querySelector('.barrow[data-i="' + i + '"]');
+      var fill = document.getElementById('bf' + i);
+      var num = document.getElementById('bn' + i);
+      var p = cur.probs[i];
+      var alive = !!cur.alive[i];
+      fill.style.width = Math.max(p > 0 ? 2 : 0, (p / Math.max(0.0001, maxP)) * 100) + '%';
+      fill.style.background = alive ? COLORS[i] : '#ccc';
+      row.classList.toggle('dropped', !alive);
+      row.classList.toggle('chosen', chosen === i);
+      if (stage === 0) {
+        num.textContent = 'logit ' + TOK[i].logit.toFixed(1) + ' / p ' + fmt(p, 4);
+      } else {
+        num.textContent = alive ? 'p ' + fmt(p, 4) : 'drop';
+      }
+    }
+
+    // 表格
+    var html = '';
+    for (var t = 0; t < TOK.length; t++) {
+      var inK = !!state.keepK[t];
+      var inP = !!state.keepP[t];
+      var c1 = stage >= 1 ? (inK ? ' class="keep"' : ' class="cut"') : ' class="dim"';
+      var c2 = stage >= 2 ? (inP ? ' class="keep"' : ' class="cut"') : ' class="dim"';
+      var c3 = stage >= 3 ? (inP ? ' class="keep"' : ' class="cut"') : ' class="dim"';
+      html += '<tr>' +
+        '<td>' + TOK[t].name + '</td>' +
+        '<td>' + TOK[t].logit.toFixed(1) + '</td>' +
+        '<td' + c1 + '>' + (stage >= 1 ? (inK ? fmt(state.pKmap[t], 4) : 'drop') : '?') + '</td>' +
+        '<td' + c2 + '>' + (stage >= 2 ? (inP ? fmt(state.pPmap[t], 4) : 'drop') : '?') + '</td>' +
+        '<td' + c3 + '>' + (stage >= 3 ? (inP ? fmt(state.pFmap[t], 4) : 'drop') : '?') + '</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = html;
+
+    // 累积条（top_p 之后才有意义）
+    var showCum = stage >= 2;
+    cumWrap.style.display = showCum ? 'block' : 'none';
+    if (showCum) {
+      var list = state.keptP.slice();
+      var total = 0;
+      var segs = list.map(function (i) { total += state.pPmap[i]; return i; });
+      var html2 = '';
+      var cum = 0;
+      list.forEach(function (i, r) {
+        var w = state.pPmap[i] * 100;
+        html2 += '<div class="seg" style="width:' + w + '%;background:' + COLORS[i] + '66;border-right:1px solid #fff"></div>';
+      });
+      cumEl.innerHTML = html2;
+      var cutLabel = stage >= 4 && sampleR >= 0 ? ('r = ' + sampleR.toFixed(3)) : ('p = ' + cfg.p.toFixed(2));
+      var pos = stage >= 4 && sampleR >= 0 ? sampleR : cfg.p;
+      cumEl.innerHTML += '<div class="pt" style="left:' + (pos * 100) + '%"></div>' +
+        '<div class="ptlabel" style="left:' + (pos * 100) + '%">' + cutLabel + '</div>';
+      cumTitle.textContent = 'top_p 的累积概率（按 p 降序；竖线 = ' + (stage >= 4 ? '本次抽签 r' : '截断阈值 p') + '）';
+    }
+
+    // 截断说明
+    if (stage >= 2) {
+      var kept = state.keptP.map(function (i) { return TOK[i].name; }).join(' + ');
+      cutinfo.textContent = 'top_p 保留: ' + kept + '（共 ' + state.keptP.length + ' 个）';
+    } else {
+      cutinfo.textContent = '';
+    }
+
+    // 抽签结果
+    if (stage >= 4 && chosen >= 0) {
+      var c = TOK[chosen];
+      sampleBox.innerHTML = 'r = <b>' + sampleR.toFixed(3) + '</b>，落在 <b>' + c.name +
+        '</b> 的区间，采出 token <b>' + c.name + '</b>（p = ' + fmt(state.pFmap[chosen], 4) + '）';
+    } else if (stage >= 3) {
+      sampleBox.innerHTML = '<span style="color:#888">下一步：沿最终概率累积，用 r ~ U(0,1) 抽签。</span>';
+    } else {
+      sampleBox.innerHTML = '';
+    }
+  }
+
+  function drawOnce() {
+    // 在最终存活者上抽签
+    var r = Math.random();
+    var acc = 0;
+    var pick = state.keptP[0];
+    for (var i = 0; i < state.keptP.length; i++) {
+      acc += state.pFmap[state.keptP[i]];
+      if (r <= acc) { pick = state.keptP[i]; break; }
+    }
+    sampleR = r;
+    chosen = pick;
+    stage = 4;
+    render();
+  }
+
+  function clearTimers() {
+    timers.forEach(function (x) { clearTimeout(x); });
+    timers = [];
+  }
+
+  function playSeq() {
+    clearTimers();
+    playing = true;
+    document.getElementById('playBtn').textContent = '暂停';
+    document.getElementById('playBtn').classList.add('on');
+    chosen = -1; sampleR = -1; stage = 0; render();
+    var plan = [
+      [1700, function () { stage = 1; render(); }],
+      [3400, function () { stage = 2; render(); }],
+      [5100, function () { stage = 3; render(); }],
+      [6800, function () { stage = 4; drawOnce(); }],
+      [9000, function () {
+        playing = false;
+        document.getElementById('playBtn').textContent = '播放';
+        document.getElementById('playBtn').classList.remove('on');
+      }]
+    ];
+    plan.forEach(function (it) {
+      timers.push(setTimeout(function () { if (playing) it[1](); }, it[0]));
+    });
+  }
+
+  function togglePlay() {
+    if (playing) {
+      playing = false; clearTimers();
+      document.getElementById('playBtn').textContent = '播放';
+      document.getElementById('playBtn').classList.remove('on');
+    } else {
+      playSeq();
+    }
+  }
+
+  function reset() {
+    playing = false; clearTimers();
+    stage = 0; chosen = -1; sampleR = -1;
+    document.getElementById('playBtn').textContent = '播放';
+    document.getElementById('playBtn').classList.remove('on');
+    render();
+  }
+
+  function updateCfg() {
+    state = compute();
+    chosen = -1; sampleR = -1;
+    if (stage > 3) stage = 3;
+    render();
+  }
+
+  buildBars();
+
+  document.getElementById('playBtn').addEventListener('click', togglePlay);
+  document.getElementById('resetBtn').addEventListener('click', reset);
+  document.getElementById('drawBtn').addEventListener('click', function () {
+    if (stage < 3) stage = 3;
+    drawOnce();
+  });
+
+  document.querySelectorAll('#chain .node').forEach(function (n) {
+    n.addEventListener('click', function () {
+      playing = false; clearTimers();
+      document.getElementById('playBtn').textContent = '播放';
+      document.getElementById('playBtn').classList.remove('on');
+      stage = Number(n.getAttribute('data-stage'));
+      if (stage === 4) { drawOnce(); } else { chosen = -1; sampleR = -1; render(); }
+    });
+  });
+
+  var kS = document.getElementById('kSlider');
+  var pS = document.getElementById('pSlider');
+  var tS = document.getElementById('tSlider');
+  kS.addEventListener('input', function () {
+    cfg.k = Number(kS.value);
+    document.getElementById('kVal').textContent = String(cfg.k);
+    updateCfg();
+  });
+  pS.addEventListener('input', function () {
+    cfg.p = Number(pS.value);
+    document.getElementById('pVal').textContent = cfg.p.toFixed(2);
+    updateCfg();
+  });
+  tS.addEventListener('input', function () {
+    cfg.T = Number(tS.value);
+    document.getElementById('tVal').textContent = cfg.T.toFixed(1);
+    updateCfg();
+  });
+
+  render();
+  playSeq();
+})();
+</script>
+</body>
+</html>

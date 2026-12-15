@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>C6.1 mul_mat 瓦片调度：动画与代码对照</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0;
+    padding: 20px 24px 40px;
+    background: #fafafa;
+    color: #222;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  p { line-height: 1.7; margin: 6px 0; color: #333; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { margin: 0; }
+  .intro { max-width: 1020px; }
+  .phase {
+    max-width: 1020px;
+    background: #fff8e6;
+    border: 1px solid #f0d9a0;
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 13px;
+    color: #6b5300;
+    margin: 10px 0 16px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin: 0 0 14px;
+  }
+  button {
+    font-size: 14px;
+    padding: 6px 18px;
+    border: 1px solid #bbb;
+    border-radius: 6px;
+    background: #fff;
+    cursor: pointer;
+  }
+  button:hover { background: #f0f0f0; }
+  button.primary { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  button.primary:hover { background: #255a94; }
+  .controls label { font-size: 13px; color: #444; display: flex; align-items: center; gap: 6px; }
+  .main {
+    display: flex;
+    gap: 26px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .left { min-width: 360px; }
+  .matrix-wrap { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px 14px; display: inline-block; }
+  .matrix-title { font-size: 13px; color: #555; margin-bottom: 6px; }
+  .params {
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11px;
+    color: #555;
+    margin-bottom: 8px;
+  }
+  .params b { color: #2b6cb0; font-weight: 600; }
+  .focusbar {
+    font-size: 12px;
+    color: #333;
+    background: #fff;
+    border: 1px dashed #bbb;
+    border-radius: 6px;
+    padding: 6px 10px;
+    margin-bottom: 8px;
+    min-height: 30px;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+  }
+  .grid {
+    display: grid;
+    gap: 4px;
+  }
+  .hdr {
+    font-size: 10px;
+    color: #888;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    line-height: 1.25;
+    min-height: 34px;
+    border-radius: 4px;
+  }
+  .hdr .axis { font-size: 9px; color: #aaa; font-style: italic; }
+  .hdr.rowhdr { justify-content: flex-end; align-items: flex-end; padding-right: 6px; }
+  .tile {
+    border-radius: 5px;
+    background: #f2f2f2;
+    border: 1px solid #ddd;
+    min-height: 44px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    transition: background .18s, color .18s;
+    user-select: none;
+    cursor: pointer;
+  }
+  .tile .cid { font-size: 15px; font-weight: 600; line-height: 1.1; }
+  .tile .dim { font-size: 9px; opacity: .75; }
+  .tile.running { box-shadow: 0 0 0 2px rgba(0,0,0,.15) inset; }
+  .tile.focus { outline: 3px solid #111; outline-offset: -2px; }
+  .counter-box {
+    margin-top: 12px;
+    font-size: 13px;
+    color: #444;
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 8px;
+    padding: 10px 14px;
+    display: inline-block;
+  }
+  .counter-box b { font-size: 20px; color: #2b6cb0; margin: 0 4px; font-variant-numeric: tabular-nums; }
+  .counter-box .hint { display: block; font-size: 11px; color: #888; margin-top: 4px; }
+  .right { flex: 1; min-width: 380px; max-width: 520px; }
+  .card {
+    background: #fff;
+    border: 1px solid #ddd;
+    border-left: 5px solid #ccc;
+    border-radius: 8px;
+    padding: 8px 12px 9px;
+    margin-bottom: 9px;
+    cursor: pointer;
+  }
+  .chead { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+  .tag {
+    font-weight: 400;
+    font-size: 11px;
+    color: #666;
+    background: #f0f0f0;
+    border-radius: 10px;
+    padding: 1px 8px;
+  }
+  .trace {
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 10.5px;
+    line-height: 1.5;
+    color: #444;
+    background: #f7f7f7;
+    border-radius: 5px;
+    padding: 5px 8px;
+    margin-top: 5px;
+    white-space: pre;
+    overflow-x: auto;
+  }
+  .bar { height: 6px; background: #eee; border-radius: 4px; overflow: hidden; margin-top: 6px; }
+  .bar .fill { height: 100%; width: 0%; border-radius: 4px; transition: width .12s linear; }
+  .owns { font-size: 10.5px; color: #777; margin-top: 4px; min-height: 13px; }
+  .log {
+    background: #1e1e1e;
+    color: #d4d4d4;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11px;
+    border-radius: 8px;
+    padding: 10px 12px;
+    height: 170px;
+    overflow-y: auto;
+    line-height: 1.55;
+  }
+  .log .t { color: #6a9955; }
+  .log .ev { color: #dcdcaa; }
+  .code-section { max-width: 1120px; }
+  .code-note { font-size: 12px; color: #666; margin: 4px 0 10px; }
+  .code-grid { display: flex; gap: 16px; flex-wrap: wrap; }
+  .code-box {
+    background: #1e1e1e;
+    color: #d4d4d4;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 1.6;
+    border-radius: 8px;
+    padding: 12px 14px;
+    flex: 1;
+    min-width: 480px;
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .code-box .cm { color: #6a9955; }
+  .code-box .kw { color: #569cd6; }
+  .code-box .ty { color: #4ec9b0; }
+  .code-box .num { color: #b5cea8; }
+  .code-box .hi { background: #264f78; border-radius: 3px; padding: 0 2px; }
+  .mem-wrap { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 14px 16px; display: inline-block; max-width: 100%; }
+  #mem { display: block; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: #555; margin: 8px 0 0; }
+  .legend .dot { margin-right: 5px; vertical-align: -1px; }
+</style>
+</head>
+<body>
+
+<h1>C6.1 mul_mat 瓦片调度：nr0=128, nr1=64, chunk_size=16, 4 线程</h1>
+<div class="intro">
+  <p>
+    <code>nr0 = ne0 = 128</code>（输出行 / 权重特征，在 dst 内存里连续），<code>nr1 = ne1 = 64</code>（token）。
+    <code>nchunk0 = ceil(128/16) = 8</code>，<code>nchunk1 = ceil(64/16) = 4</code>，<code>dr0 = dr1 = 16</code>，共 32 片。
+    128 和 64 都是 16 的倍数，所以每片都是整齐的 16x16，没有尾片，片起点 64B 对齐。
+    线性编号 <code>id = ith1*8 + ith0</code>。开局每个线程领 <code>chunk = ith</code>，之后用 <code>atomic_fetch_add</code> 先到先得。
+  </p>
+  <p>点击任意瓦片或线程卡片，可以把它设为焦点，查看它在代码里对应的变量代入。</p>
+</div>
+<div class="phase">
+  阶段 1（已过）：全体线程把 src1 从 F32 转成 vec_dot 类型（按 <code>ne10</code> 分块），然后 <code>ggml_barrier</code> 汇合，线程 0 已把 <code>current_chunk</code> 置为 4。下面进入阶段 2：chunk 队列。
+</div>
+
+<div class="controls">
+  <button id="playBtn" class="primary">播放</button>
+  <button id="resetBtn">重置</button>
+  <label>速度 <input type="range" id="speed" min="1" max="10" value="6"></label>
+  <label><input type="checkbox" id="jitter" checked> 模拟耗时不均（cache 差异）</label>
+</div>
+
+<div class="main">
+  <div class="left">
+    <div class="matrix-wrap">
+      <div class="matrix-title">输出矩阵 dst（128 x 64）：格子 = 一个瓦片，数字 = 线性 chunk id</div>
+      <div class="params">
+        nr0=<b>128</b> nr1=<b>64</b> chunk_size=<b>16</b> -&gt;
+        nchunk0=<b>8</b> nchunk1=<b>4</b> dr0=<b>16</b> dr1=<b>16</b> 总片数=<b>32</b>
+      </div>
+      <div class="focusbar" id="focusbar">焦点：点击瓦片或线程卡片</div>
+      <div class="grid" id="grid"></div>
+    </div>
+    <div class="counter-box">
+      current_chunk（下一个可领的 id）= <b id="counter">4</b>
+      <span class="hint">fetch_add 返回旧值，随后计数 +1；涨到 32 后所有线程退出 while</span>
+    </div>
+  </div>
+
+  <div class="right">
+    <div id="cards"></div>
+    <div class="log" id="log"></div>
+  </div>
+</div>
+
+<div class="code-section">
+  <h2>动画与代码的对应关系</h2>
+  <div class="code-note">
+    左框是参数推导（<code>ggml-cpu.c:1382-1410</code>），右框是每个线程都执行的领取循环（<code>ggml-cpu.c:1415-1442</code>）。
+    线程卡片里的 trace 就是右框代码按当前 <code>current_chunk</code> 的逐行代入，注释里是同一条式子在当前例子中的数值。
+  </div>
+  <div class="code-grid">
+    <div class="code-box"><span class="cm">// ggml/src/ggml-cpu/ggml-cpu.c:1382-1410</span>
+<span class="kw">const</span> <span class="ty">int64_t</span> nr0 = ne0;                 <span class="cm">// 128</span>
+<span class="kw">const</span> <span class="ty">int64_t</span> nr1 = ne1 * ne2 * ne3;     <span class="cm">// 64 * 1 * 1</span>
+<span class="ty">int</span> chunk_size = <span class="num">16</span>;                   <span class="cm">// nr0==1 或 nr1==1 时升到 64</span>
+<span class="ty">int64_t</span> nchunk0 = (nr0 + chunk_size - <span class="num">1</span>) / chunk_size;   <span class="cm">// ceil(128/16) = 8</span>
+<span class="ty">int64_t</span> nchunk1 = (nr1 + chunk_size - <span class="num">1</span>) / chunk_size;   <span class="cm">// ceil( 64/16) = 4</span>
+<span class="cm">// nchunk0*nchunk1 = 32 &gt;= nth*4 = 16，走二维块切，不退化</span>
+<span class="kw">const</span> <span class="ty">int64_t</span> dr0 = (nr0 + nchunk0 - <span class="num">1</span>) / nchunk0;        <span class="cm">// 16</span>
+<span class="kw">const</span> <span class="ty">int64_t</span> dr1 = (nr1 + nchunk1 - <span class="num">1</span>) / nchunk1;        <span class="cm">// 16</span></div>
+    <div class="code-box"><span class="cm">// ggml/src/ggml-cpu/ggml-cpu.c:1415-1442（每个线程都执行这段）</span>
+<span class="ty">int</span> current_chunk = ith;                    <span class="cm">// 开局：0/1/2/3</span>
+<span class="kw">while</span> (current_chunk &lt; nchunk0 * nchunk1) {  <span class="cm">// &lt; 32</span>
+    <span class="kw">const</span> <span class="ty">int64_t</span> ith0 = current_chunk % nchunk0; <span class="cm">// % 8</span>
+    <span class="kw">const</span> <span class="ty">int64_t</span> ith1 = current_chunk / nchunk0; <span class="cm">// / 8</span>
+    <span class="kw">const</span> <span class="ty">int64_t</span> ir0_start = dr0 * ith0;           <span class="cm">// 16 * ith0</span>
+    <span class="kw">const</span> <span class="ty">int64_t</span> ir0_end   = MIN(ir0_start + dr0, nr0);
+    <span class="kw">const</span> <span class="ty">int64_t</span> ir1_start = dr1 * ith1;           <span class="cm">// 16 * ith1</span>
+    <span class="kw">const</span> <span class="ty">int64_t</span> ir1_end   = MIN(ir1_start + dr1, nr1);
+    <span class="cm">// -&gt; one_chunk(...)：算 [ir0_start,ir0_end) x [ir1_start,ir1_end)</span>
+    <span class="kw">if</span> (nth &gt;= nchunk0 * nchunk1) <span class="kw">break</span>;      <span class="cm">// 4 &gt;= 32，不触发</span>
+    current_chunk = atomic_fetch_add_explicit(
+        &amp;params-&gt;threadpool-&gt;current_chunk, <span class="num">1</span>, memory_order_relaxed);
+}</div>
+  </div>
+
+  <h2>同一时刻的内存视图：一片不是连续内存</h2>
+  <p style="max-width: 1020px;">
+    dst 内存按 ir1（token）分行，每行 128 个 float = 512B（<code>nb1</code>）；ir0 方向连续（<code>nb0 = 4B</code>）。
+    图上每个小格 = 1 个 float。颜色与上方瓦片同步：正在算的片深色，算完的片浅色，焦点瓦片带黑框。
+    例如 chunk 13（ir0 [80,96) x ir1 [16,32)）在内存里是 <b>16 段 x 64B</b>（16 个连续 float，正好一条 cache line），
+    段起点相距 512B：<code>offset = ir0*4 + ir1*512</code>。
+  </p>
+  <div class="mem-wrap">
+    <canvas id="mem"></canvas>
+    <div class="legend">
+      <span><span class="dot" style="background:#e15759"></span>T0</span>
+      <span><span class="dot" style="background:#4e79a7"></span>T1</span>
+      <span><span class="dot" style="background:#59a14f"></span>T2</span>
+      <span><span class="dot" style="background:#f28e2b"></span>T3</span>
+      <span><span class="dot" style="background:#f2f2f2;border:1px solid #ccc"></span>未领取</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---- 常量：代入 ggml-cpu.c:1382-1410 的公式，nr0=128, nr1=64 ----
+  var NR0 = 128, NR1 = 64, CHUNK = 16;
+  var NC0 = Math.ceil(NR0 / CHUNK);   // 8
+  var NC1 = Math.ceil(NR1 / CHUNK);   // 4
+  var DR0 = Math.ceil(NR0 / NC0);     // 16
+  var DR1 = Math.ceil(NR1 / NC1);     // 16
+  var NT = 4;
+  var TOTAL = NC0 * NC1;              // 32
+  var NB1 = NR0 * 4;                  // 512B
+  var COLORS = ['#e15759', '#4e79a7', '#59a14f', '#f28e2b'];
+
+  function tileRange(id) {
+    var i0 = id % NC0;
+    var i1 = Math.floor(id / NC0);
+    var r0 = [DR0 * i0, Math.min(DR0 * i0 + DR0, NR0)];
+    var r1 = [DR1 * i1, Math.min(DR1 * i1 + DR1, NR1)];
+    return { r0: r0, r1: r1 };
+  }
+
+  // 每片 16x16 面积相同，抖动模拟 cache 命中差异
+  function tileCost(id, jit) {
+    var t = tileRange(id);
+    var area = (t.r0[1] - t.r0[0]) * (t.r1[1] - t.r1[0]);
+    var c = Math.round(area / 20);
+    if (jit) c += Math.floor(Math.random() * 5) - 2;
+    return Math.max(5, c);
+  }
+
+  // ---- 状态 ----
+  var cells = [];
+  var rowHdrs = [];
+  var colHdrs = [];
+  var cardEls = [];
+  var threads = [];
+  var chunkState = [];
+  var focus = { t: -1, id: -1 };
+  var counter = NT;
+  var clock = 0;
+  var playing = false;
+  var finished = false;
+  var speed = 6;
+  var lastTs = 0;
+  var acc = 0;
+
+  var gridEl = document.getElementById('grid');
+  var logEl = document.getElementById('log');
+  var counterEl = document.getElementById('counter');
+  var focusEl = document.getElementById('focusbar');
+  var playBtn = document.getElementById('playBtn');
+  var speedEl = document.getElementById('speed');
+  var jitterEl = document.getElementById('jitter');
+
+  // ---- 建矩阵网格 ----
+  function buildGrid() {
+    gridEl.style.gridTemplateColumns = '64px repeat(' + NC1 + ', 74px)';
+    var html = '<div class="hdr"></div>';
+    for (var j = 0; j < NC1; j++) {
+      html += '<div class="hdr colhdr" data-j="' + j + '">' +
+                '<span class="axis">ir1</span>[' + (DR1 * j) + ',' + Math.min(DR1 * j + DR1, NR1) + ')' +
+              '</div>';
+    }
+    for (var i = 0; i < NC0; i++) {
+      html += '<div class="hdr rowhdr" data-i="' + i + '">' +
+                '<span class="axis">ir0</span>[' + (DR0 * i) + ',' + Math.min(DR0 * i + DR0, NR0) + ')' +
+              '</div>';
+      for (var k = 0; k < NC1; k++) {
+        var id = k * NC0 + i;
+        var t = tileRange(id);
+        html += '<div class="tile" data-id="' + id + '">' +
+                  '<div class="cid">' + id + '</div>' +
+                  '<div class="dim">' + (t.r0[1] - t.r0[0]) + 'x' + (t.r1[1] - t.r1[0]) + '</div>' +
+                '</div>';
+      }
+    }
+    gridEl.innerHTML = html;
+    cells = [];
+    rowHdrs = [];
+    colHdrs = [];
+    var n;
+    for (n = 0; n < NC0; n++) rowHdrs[n] = gridEl.querySelector('.rowhdr[data-i="' + n + '"]');
+    for (n = 0; n < NC1; n++) colHdrs[n] = gridEl.querySelector('.colhdr[data-j="' + n + '"]');
+    var nodes = gridEl.querySelectorAll('.tile');
+    for (n = 0; n < nodes.length; n++) cells[Number(nodes[n].getAttribute('data-id'))] = nodes[n];
+
+    gridEl.addEventListener('click', function (ev) {
+      var el = ev.target;
+      while (el && el !== gridEl && !el.classList.contains('tile')) el = el.parentElement;
+      if (!el || el === gridEl) return;
+      var id = Number(el.getAttribute('data-id'));
+      var st = chunkState[id];
+      if (st) { focus = { t: st.t, id: id }; render(); }
+    });
+  }
+
+  // ---- 建线程卡片 ----
+  function buildCards() {
+    var host = document.getElementById('cards');
+    var html = '';
+    for (var i = 0; i < NT; i++) {
+      html += '<div class="card" id="card' + i + '" style="border-left-color:' + COLORS[i] + '">' +
+                '<div class="chead"><span class="dot" style="background:' + COLORS[i] + '"></span>T' + i +
+                  ' <span class="tag" id="tag' + i + '">idle</span></div>' +
+                '<pre class="trace" id="tr' + i + '"></pre>' +
+                '<div class="bar"><div class="fill" id="bar' + i + '" style="background:' + COLORS[i] + '"></div></div>' +
+                '<div class="owns" id="own' + i + '"></div>' +
+              '</div>';
+    }
+    host.innerHTML = html;
+    cardEls = [];
+    for (var j = 0; j < NT; j++) {
+      cardEls[j] = document.getElementById('card' + j);
+      (function (idx) {
+        cardEls[idx].addEventListener('click', function () {
+          if (threads[idx].chunk !== null) {
+            focus = { t: idx, id: threads[idx].chunk };
+          }
+          render();
+        });
+      })(j);
+    }
+  }
+
+  // ---- 日志 ----
+  function logEvent(text) {
+    var div = document.createElement('div');
+    div.innerHTML = '<span class="t">[t=' + clock + ']</span> <span class="ev">' + text + '</span>';
+    logEl.appendChild(div);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  // ---- 内存画布 ----
+  var memCanvas = document.getElementById('mem');
+  var memBase = document.createElement('canvas');
+  var ML = 58, MT = 26, CELL = 4;
+  var MEMW = ML + NR0 * CELL + 18;
+  var MEMH = MT + NR1 * CELL + 48;
+
+  function buildMemBase() {
+    memBase.width = MEMW; memBase.height = MEMH;
+    memCanvas.width = MEMW; memCanvas.height = MEMH;
+    var g = memBase.getContext('2d');
+    g.fillStyle = '#ffffff';
+    g.fillRect(0, 0, MEMW, MEMH);
+
+    // 每格一条很淡的线，每 16 格（瓦片边界）一条稍深的线
+    var x, y;
+    for (x = 0; x <= NR0; x++) {
+      g.strokeStyle = (x % 16 === 0) ? '#cfcfcf' : '#f2f2f2';
+      g.beginPath(); g.moveTo(ML + x * CELL + 0.5, MT); g.lineTo(ML + x * CELL + 0.5, MT + NR1 * CELL); g.stroke();
+    }
+    for (y = 0; y <= NR1; y++) {
+      g.strokeStyle = (y % 16 === 0) ? '#cfcfcf' : '#f2f2f2';
+      g.beginPath(); g.moveTo(ML, MT + y * CELL + 0.5); g.lineTo(ML + NR0 * CELL, MT + y * CELL + 0.5); g.stroke();
+    }
+    g.strokeStyle = '#999';
+    g.strokeRect(ML + 0.5, MT + 0.5, NR0 * CELL, NR1 * CELL);
+
+    g.fillStyle = '#555';
+    g.font = '11px sans-serif';
+    g.textAlign = 'left';
+    g.fillText('ir0 (nb0 = 4B, 连续) -> 128', ML, 16);
+    g.fillText('0', ML - 18, MT + 9);
+    g.fillText('64', ML - 18, MT + NR1 * CELL + 4);
+    g.fillText('0', ML - 1, MT - 5);
+    g.fillText('128', ML + NR0 * CELL - 12, MT - 5);
+    g.save();
+    g.translate(13, MT + NR1 * CELL / 2);
+    g.rotate(-Math.PI / 2);
+    g.textAlign = 'center';
+    g.fillText('ir1 (nb1 = 512B)', 0, 0);
+    g.restore();
+
+    g.fillStyle = '#888';
+    g.font = '11px sans-serif';
+    g.fillText('一行 = 1 个 token 的 128 个输出 float = 512B (nb1)', ML, MEMH - 22);
+    g.fillText('一段 = 16 个连续 float = 64B = 1 条 cache line；段间跳 512B', ML, MEMH - 6);
+  }
+
+  function renderMem() {
+    var g = memCanvas.getContext('2d');
+    g.clearRect(0, 0, MEMW, MEMH);
+    g.drawImage(memBase, 0, 0);
+    var id, st, t, k;
+    for (id = 0; id < TOTAL; id++) {
+      st = chunkState[id];
+      if (!st) continue;
+      t = tileRange(id);
+      g.fillStyle = COLORS[st.t] + (st.status === 'run' ? 'dd' : '3d');
+      for (k = t.r1[0]; k < t.r1[1]; k++) {
+        g.fillRect(ML + t.r0[0] * CELL, MT + k * CELL, (t.r0[1] - t.r0[0]) * CELL, CELL);
+      }
+    }
+    if (focus.id >= 0 && chunkState[focus.id]) {
+      st = chunkState[focus.id];
+      t = tileRange(focus.id);
+      var fx = ML + t.r0[0] * CELL;
+      var fy = MT + t.r1[0] * CELL;
+      var fw = (t.r0[1] - t.r0[0]) * CELL;
+      var fh = (t.r1[1] - t.r1[0]) * CELL;
+      g.save();
+      g.setLineDash([5, 3]);
+      g.strokeStyle = '#111';
+      g.lineWidth = 2;
+      g.strokeRect(fx - 1, fy - 1, fw + 2, fh + 2);
+      g.restore();
+    }
+  }
+
+  // ---- 渲染 ----
+  function render() {
+    var id, cell, st, th, i, n;
+
+    for (id = 0; id < TOTAL; id++) {
+      cell = cells[id];
+      if (!cell) continue;
+      st = chunkState[id];
+      if (!st) {
+        cell.style.background = '';
+        cell.style.color = '';
+        cell.className = 'tile';
+      } else if (st.status === 'run') {
+        cell.style.background = COLORS[st.t];
+        cell.style.color = '#fff';
+        cell.className = 'tile running' + (focus.id === id ? ' focus' : '');
+      } else {
+        cell.style.background = COLORS[st.t] + '40';
+        cell.style.color = '#222';
+        cell.className = 'tile' + (focus.id === id ? ' focus' : '');
+      }
+    }
+    counterEl.textContent = counter;
+
+    for (n = 0; n < NC0; n++) rowHdrs[n].style.background = '';
+    for (n = 0; n < NC1; n++) colHdrs[n].style.background = '';
+
+    if (focus.id >= 0 && chunkState[focus.id]) {
+      st = chunkState[focus.id];
+      var ith0 = focus.id % NC0;
+      var ith1 = Math.floor(focus.id / NC0);
+      rowHdrs[ith0].style.background = COLORS[st.t] + '40';
+      colHdrs[ith1].style.background = COLORS[st.t] + '40';
+      var tr = tileRange(focus.id);
+      focusEl.innerHTML = '焦点 T' + st.t + ' chunk ' + focus.id +
+        ': ir0_start=' + tr.r0[0] + ', ir0_end=' + tr.r0[1] +
+        ', ir1_start=' + tr.r1[0] + ', ir1_end=' + tr.r1[1];
+    } else {
+      focusEl.textContent = '焦点：点击瓦片或线程卡片';
+    }
+
+    for (i = 0; i < NT; i++) {
+      th = threads[i];
+      var tagEl = document.getElementById('tag' + i);
+      var trEl = document.getElementById('tr' + i);
+      var barEl = document.getElementById('bar' + i);
+      var ownEl = document.getElementById('own' + i);
+
+      if (th.chunk !== null) {
+        var cid = th.chunk;
+        var t2 = tileRange(cid);
+        var i0 = cid % NC0;
+        var i1 = Math.floor(cid / NC0);
+        var pct = th.cost > 0 ? Math.round((th.cost - th.remain) / th.cost * 100) : 0;
+        tagEl.textContent = 'chunk ' + cid;
+        trEl.textContent =
+          'current_chunk = ' + cid + '\n' +
+          'ith0 = ' + cid + ' % ' + NC0 + ' = ' + i0 + '\n' +
+          'ith1 = ' + cid + ' / ' + NC0 + ' = ' + i1 + '\n' +
+          'ir0_start = ' + DR0 + '*' + i0 + ' = ' + t2.r0[0] + ', ir0_end = ' + t2.r0[1] + '\n' +
+          'ir1_start = ' + DR1 + '*' + i1 + ' = ' + t2.r1[0] + ', ir1_end = ' + t2.r1[1];
+        barEl.style.width = pct + '%';
+      } else {
+        tagEl.textContent = finished ? 'done' : 'idle';
+        trEl.textContent = 'current_chunk = ' + counter + ' >= 32\n// while 条件不成立，退出（空闲）';
+        barEl.style.width = '0%';
+      }
+      var owns = [];
+      for (var q = 0; q < TOTAL; q++) {
+        if (chunkState[q] && chunkState[q].t === i) owns.push(q);
+      }
+      ownEl.textContent = '已领: ' + (owns.length ? owns.join(', ') : '-') + ' （' + owns.length + ' 片）';
+    }
+
+    renderMem();
+  }
+
+  // ---- 调度 ----
+  function claim(ti, id, isFirst) {
+    var th = threads[ti];
+    th.chunk = id;
+    th.cost = tileCost(id, jitterEl.checked);
+    th.remain = th.cost;
+    chunkState[id] = { t: ti, status: 'run' };
+    focus = { t: ti, id: id };
+    if (isFirst) {
+      logEvent('T' + ti + ' 领到 chunk ' + id + '（开局 current_chunk = ith，不占原子计数）');
+    }
+  }
+
+  function tick() {
+    clock++;
+    for (var i = 0; i < NT; i++) {
+      var th = threads[i];
+      if (th.chunk === null) continue;
+      th.remain--;
+      if (th.remain > 0) continue;
+
+      var done = th.chunk;
+      chunkState[done].status = 'done';
+      logEvent('T' + th.id + ' 完成 chunk ' + done);
+      th.chunk = null;
+
+      if (counter < TOTAL) {
+        var next = counter;
+        counter++;
+        claim(th.id, next, false);
+        logEvent('T' + th.id + ' fetch_add 返回 ' + next + '，current_chunk 变 ' + counter + '，开算 chunk ' + next);
+      } else {
+        logEvent('T' + th.id + ' 队列已空（current_chunk = ' + counter + '），while 退出，闲着');
+      }
+    }
+
+    var allIdle = true;
+    for (var j = 0; j < NT; j++) if (threads[j].chunk !== null) { allIdle = false; break; }
+    if (allIdle && !finished) {
+      finished = true;
+      playing = false;
+      var parts = [];
+      for (var q = 0; q < NT; q++) {
+        var cnt = 0;
+        for (var r = 0; r < TOTAL; r++) if (chunkState[r] && chunkState[r].t === q) cnt++;
+        parts.push('T' + q + '=' + cnt);
+      }
+      logEvent('全部 ' + TOTAL + ' 片完成。各线程领片数: ' + parts.join(', ') + '（快的多领、慢的少领）');
+      playBtn.textContent = '播放';
+    }
+  }
+
+  // ---- 主循环 ----
+  function frame(ts) {
+    if (!playing) { lastTs = 0; return; }
+    if (!lastTs) lastTs = ts;
+    acc += ts - lastTs;
+    lastTs = ts;
+    var tickMs = 230 - speed * 20;   // speed 1..10 -> 210..30 ms
+    var guard = 0;
+    while (acc >= tickMs && guard < 6) {
+      acc -= tickMs;
+      guard++;
+      tick();
+      if (!playing) break;
+    }
+    render();
+    if (playing) requestAnimationFrame(frame);
+  }
+
+  function reset() {
+    playing = false;
+    finished = false;
+    clock = 0;
+    counter = NT;
+    lastTs = 0;
+    acc = 0;
+    focus = { t: -1, id: -1 };
+    logEl.innerHTML = '';
+    chunkState = new Array(TOTAL);
+    for (var z = 0; z < TOTAL; z++) chunkState[z] = null;
+    threads = [];
+    for (var i = 0; i < NT; i++) threads.push({ id: i, chunk: null, remain: 0, cost: 0 });
+    logEvent('阶段 1 完成：wdata 转换 + barrier，thread 0 store current_chunk = ' + NT);
+    for (var k = 0; k < NT; k++) claim(k, k, true);
+    render();
+    playBtn.textContent = '播放';
+  }
+
+  function togglePlay() {
+    if (finished) reset();
+    playing = !playing;
+    playBtn.textContent = playing ? '暂停' : '播放';
+    if (playing) {
+      lastTs = 0;
+      acc = 0;
+      requestAnimationFrame(frame);
+    }
+  }
+
+  // ---- 启动 ----
+  buildGrid();
+  buildCards();
+  buildMemBase();
+  reset();
+
+  playBtn.addEventListener('click', togglePlay);
+  document.getElementById('resetBtn').addEventListener('click', reset);
+  speedEl.addEventListener('input', function () { speed = Number(speedEl.value); });
+})();
+</script>
+</body>
+</html>

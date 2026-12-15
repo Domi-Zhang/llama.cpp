@@ -234,6 +234,9 @@ out_2 = 0.0179*V_0 + 0.0066*V_1 + 0.9756*V_2        = [ 1.15,  1.04]
 
 - token 0 只看自己（纯 V_0）；token 1 输出重心在 V_1 上但混了一点 V_0；token 2 约 97.6% 落在 V_2。这就是"根据上下文更新每个 token 表示"的本质：每个输出都是对历史 V 的加权平均，因果下主要吸收自己和更早的信息。
 
+> 配合动画阅读：[`demos/02-attention-demo.html`](demos/02-attention-demo.html)：3x3 分数 -> 因果掩码 -> 逐行 max-shift softmax -> 加权 V，含代码对照。
+
+
 **单头输出之后**（超出 `build_attn_mha` 的范围，属于解码器构图，见 01 笔记）：
 1. 合并头：所有头的 `out [L, d]` 拼回 `[L, n_embd]`（拼接，不是求和）。
 2. 输出投影：`attn_out = concat_heads * W_o`，收缩 `n_embd` 维。

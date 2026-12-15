@@ -6,6 +6,7 @@
 > 衔接：专家按需搬运见 `07 §5`；MoE 的 LoRA 叠加见 `17 §3.3`；哪些架构是 MoE 见 `08b §2`。
 > 2026-08-17 修订：扩充为初学者详细版（路由数值例子等）。
 > 2026-12-08 补强：`ids`/`weights` 多 token 数值表、`mul_mat_id` 槽位展开表、LoRA 与架构交叉引用。
+> 2026-12-11 补：CPU 后端 `mul_mat_id` 与普通 `mul_mat` 的调度对比（变量取值差异、路由表、CUDA 路径对照）。
 > 记法约定：ggml 张量维度用花括号 `ne = {d0, d1, ...}`（`ne[0]` 是连续维，见 `00a`）；中括号仅用于 C 下标/元素列表；引用的 ggml 源码注释保持原样不动。
 
 ## 为什么需要 MoE：稀疏激活 vs 稠密
@@ -236,6 +237,8 @@ out_2 = 0.55 * c[:,0,2] + 0.45 * c[:,1,2]
 
 这就是图里 `for i in 0..k-1: view_2d -> add` 那段的实际含义：沿 `ne[1]`（槽位维）切两片，逐片相加。
 
+> 配合动画阅读：[`demos/03-moe-demo.html`](demos/03-moe-demo.html)：router 打分 -> top-k -> 分派图 -> 加权合并（4 专家单 token + 6 专家 3 token 两段）。
+
 MoE 层挂 LoRA 时走的是 `build_lora_mm_id`（`llama-graph.cpp:1116`）：主项仍是 `ggml_mul_mat_id`，LoRA 项用同一个 `ids` 再做两次 `mul_mat_id`（A 降维、B 升维），最后按 `alpha/r` 缩放相加。细节见 `17 §3.3`。
 
 哪些模型是 MoE：看 GGUF metadata 里 `n_expert > 1`，源码侧是 `layer.ffn_gate_inp != nullptr`。`08b` 的架构表里 DeepSeek 系、Mixtral、Qwen3-MoE、LLaMA4、Grok 等都属于这一类。
@@ -298,7 +301,36 @@ mul_mat_id(as, b, ids):           # as:[cols,rows,n_expert] b:[cols,k,n_tok] ids
     return c
 ```
 
-这把「每个 token 只过自己的专家」用一个图节点表达，避免在图里写 `for e, for t` 的两层 Python/C++ 循环；后端（CPU/CUDA/Metal）各自用一次 grouped GEMM 高效实现。
+这把「每个 token 只过自己的专家」用一个图节点表达，避免在图里写 `for e, for t` 的两层 Python/C++ 循环；后端（CPU/CUDA/Metal）各有自己的高效实现，形式不同（见下一节 CPU 与 CUDA 的对照）。
+
+#### CPU 后端实现：与普通 `mul_mat` 的对比（`ggml-cpu.c`）
+
+图上是两个 op，但 CPU 后端里两者共享同一套「chunk 队列 + 动态领取」调度骨架（机制详见 `00d C6.1`）。入口：
+
+- 普通：`ggml_compute_forward_mul_mat`（`ggml-cpu.c:1245`），一次调用 = 一张权重矩阵 @ 一批 token；
+- MoE：`ggml_compute_forward_mul_mat_id`（`ggml-cpu.c:1525`），一次调用 = `n_as` 个（= src0->ne[2] 专家数，`:1557`）小 matmul 的集合，每个专家只算路由给它的行；`ids` 取自 `dst->src[2]`。
+
+**MoE 版多出来的三步**：
+
+1. 建路由表（线程 0，`:1613-1628`）：`matrix_rows[cur_a][j] = {槽位 id, token iid1}`、`matrix_row_counts[cur_a] = cne1`，把不规则的 `ids` 整理成「每个专家一份行清单」；
+2. 外层专家循环（`:1638-1643`）：`for cur_a in 0..n_as-1`，`cne1 == 0` 的空专家直接跳过；
+3. 每专家独立队列（`:1571-1572`、`:1631-1634`）：`atomic_current_chunk[n_as]` 按 `CACHE_LINE_SIZE` 间隔排布（防专家间伪共享），各专家分别 reset 为 `nth`。
+
+**变量取值差异**（nchunk/dr 公式相同，数据含义不同）：
+
+| 量 | `mul_mat`（`:1245`） | `mul_mat_id`（`:1525`） |
+|---|---|---|
+| `src0->ne[2]` | 广播批量维 | `n_as` = 专家数 |
+| `nr0` | `ne0`（= ne01） | `ne01`（当前专家权重的行数） |
+| `nr1` | `ne1*ne2*ne3`（全部 token） | `cne1`（该专家分到的行数，数据依赖，`:1650`） |
+| 队列 | 1 个 `current_chunk` | `n_as` 个，cache line 对齐 |
+| `ir1` 寻址 | 反解 `i11/i12/i13`（规则网格） | 查 `matrix_rows[cur_a][ir1]` -> `{槽位, token}`（`:1485-1505`） |
+| dst 写入 | `dst[ir0][ir1]` | `dst[ir0][槽位][token]` |
+| `tmp` 缓冲 | `tmp[32]`（支持 mmla 双行） | `tmp[16]`（固定单行，`:1480`） |
+
+**相同点**：`chunk_size` 16 / 退化 64（`:1652-1655`）、`nchunkX = ceil(nrX/chunk_size)`、`drX = ceil(nrX/nchunkX)`、`nchunk0*nchunk1 < nth*4` 退化分支（`:1663-1666`）、NUMA 关闭 chunking、wdata 量化转换按 `ne10` 块切（`:1598-1609`）。
+
+**为什么 CPU 拆成逐专家循环**：路由后每个专家的行集不规则，只能查表；先分组再让专家内部回到规则稠密 matmul，才能复用同一套 chunk 调度。CUDA 端不同：小 batch 走带 `ids` 的专用 mmvq/mmvf/mmq 变体（`ggml-cuda.cu:2651-2670`），兜底路径则把 token 按专家排序拷贝后，每专家跑一次普通 matmul 再散回（`:2674-2715` 排序）。这就是「追问方向」里 grouped GEMM 问题的答案形态：CPU 是间接寻址逐专家算，CUDA 走专用 fused 内核或显式排序。
 
 ## 设计动机澄清
 

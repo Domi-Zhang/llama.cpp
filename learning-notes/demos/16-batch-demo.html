@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>16 多序列合批：batch 组成、KV cell 归属与 mask 隔离</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; padding: 20px 24px 40px; background: #fafafa; color: #222;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  p { line-height: 1.7; margin: 6px 0; color: #333; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { margin: 0; }
+  .intro { max-width: 1080px; }
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+  button {
+    font-size: 13px; padding: 6px 14px; border: 1px solid #bbb; border-radius: 6px;
+    background: #fff; cursor: pointer;
+  }
+  button:hover { background: #f0f0f0; }
+  button.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .stagebar {
+    max-width: 1080px; background: #eef4fb; border: 1px solid #c9dcf3; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; color: #234; margin-bottom: 14px;
+  }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+  .col { flex: 1; min-width: 460px; }
+  table { border-collapse: collapse; font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 11.5px; }
+  th, td { border: 1px solid #e4e4e4; padding: 4px 8px; text-align: center; }
+  th { background: #f5f5f5; color: #555; font-weight: 600; }
+  td.dim { color: #bbb; }
+  .slots { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+  .slot {
+    border: 1px solid #ddd; border-radius: 8px; padding: 8px 12px; min-width: 92px;
+    font-size: 12px; background: #fafafa;
+  }
+  .slot .sid { font-family: "SF Mono", Consolas, Menlo, monospace; font-weight: 600; }
+  .slot .st { color: #888; font-size: 11px; margin-top: 2px; }
+  .kvstrip { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
+  .kv {
+    width: 34px; height: 34px; border-radius: 4px; font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 9px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    color: #222; border: 1px solid rgba(0,0,0,.12);
+  }
+  .kv b { font-size: 10px; }
+  .maskwrap { overflow-x: auto; margin-top: 6px; }
+  .mask td { width: 30px; height: 26px; padding: 0; font-size: 11px; }
+  .mask td.kept { background: #dcecfb; color: #1c4f80; }
+  .mask td.drop { background: #f4f4f4; color: #c9c9c9; }
+  .mask td.rowlab, .mask th { background: #f7f7f7; }
+  .mask th { font-size: 10px; padding: 2px 3px; }
+  .tl { border-collapse: collapse; margin-top: 6px; }
+  .tl td, .tl th { width: 46px; height: 28px; padding: 0; font-size: 10px; }
+  .tl td.on { color: #fff; }
+  .tl td.off { background: #fafafa; color: #ccc; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: #555; margin-top: 8px; flex-wrap: wrap; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 5px; vertical-align: -1px; }
+  .events { font-size: 12px; color: #444; margin-top: 8px; line-height: 1.7; }
+  .events li { margin: 2px 0; }
+  .code-grid { display: flex; gap: 16px; flex-wrap: wrap; max-width: 1140px; margin-top: 18px; }
+  .code-box {
+    background: #1e1e1e; color: #d4d4d4; font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.6; border-radius: 8px; padding: 12px 14px;
+    flex: 1; min-width: 480px; overflow-x: auto; white-space: pre;
+  }
+  .code-box .cm { color: #6a9955; }
+  .code-box .kw { color: #569cd6; }
+  .code-box .ty { color: #4ec9b0; }
+  .code-box .num { color: #b5cea8; }
+  .note { font-size: 12px; color: #777; }
+</style>
+</head>
+<body>
+
+<h1>16 多序列合批：batch 组成、KV cell 归属与 mask 隔离</h1>
+<div class="intro">
+  <p>
+    <code>llama-server --parallel 3</code>，slot 0/1/2 对应 seq 0/1/2。请求 A（prompt 3 token）、B（4 token）、C（1 token）先 prefill；
+    之后每个 decode step 每个活跃 seq 只加 1 个 token。第 3 步时 C 达到 n_predict 结束，请求 D（2 token prompt）当步补位并 prefill。
+    这正是 continuous batching：不等整个 batch 清空，空出的槽位立刻复用。
+  </p>
+  <p class="note" style="font-size:12px;color:#777">
+    下方 mask 矩阵的行 = 当前 step 的 batch token（query），列 = 此刻 KV cache 里的 cell。
+    <code>0</code> 表示可见（同一 seq 且 pos 不晚于 query），<code>x</code> 表示被 mask 掉（跨序列隔离 + 因果掩码）。
+    规则见 <code>src/llama-kv-cache.cpp:1528</code> 的 set_input_kq_mask_impl。
+  </p>
+</div>
+
+<div class="controls">
+  <button id="prevBtn">上一步</button>
+  <button id="playBtn" class="on">播放</button>
+  <button id="nextBtn">下一步</button>
+  <button id="resetBtn">重置</button>
+  <span style="font-size:12px;color:#666" id="stepLabel"></span>
+</div>
+<div class="stagebar" id="stagebar"></div>
+
+<div class="row">
+  <div class="col card">
+    <div style="font-size:12px;color:#555;margin-bottom:6px">当前 step 的 batch（server_batch.add -&gt; render）</div>
+    <table id="batchTab">
+      <thead><tr><th>token</th><th>seq</th><th>pos</th><th>logits</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="slots" id="slots"></div>
+    <div class="events" id="events"></div>
+  </div>
+
+  <div class="col card">
+    <div style="font-size:12px;color:#555;margin-bottom:6px">KV cache cell（按写入顺序；颜色 = 隶属 seq）</div>
+    <div class="kvstrip" id="kvstrip"></div>
+    <div class="legend" id="kvlegend"></div>
+    <div style="font-size:12px;color:#555;margin:12px 0 0">本 step 的 kq_mask（行 = batch query，列 = KV cell）</div>
+    <div class="maskwrap" id="maskwrap"></div>
+  </div>
+</div>
+
+<div class="card" style="margin-top:14px">
+  <div style="font-size:12px;color:#555;margin-bottom:4px">slot 时间线：某 seq 在某 step 是否有 token 进 batch（数字 = 该 step 的 token 数）</div>
+  <div id="timeline"></div>
+</div>
+
+<div class="code-grid">
+  <div class="code-box"><span class="cm">// 组 batch：server-context.cpp:2902-3040 pre_decode()</span>
+<span class="kw">for</span> (slot : slots) {
+  <span class="kw">if</span> (slot.state != IDLE) {
+    batch.add(tok, seq_id = slot.id, pos, need_logits);
+  }
+}
+batch.render() -&gt; llama_batch;   <span class="cm">// :2782</span>
+llama_decode(ctx, batch);        <span class="cm">// :3612</span>
+
+<span class="cm">// 一个 batch 里可以同时有 prefill 和 decode token，</span>
+<span class="cm">// 各 token 自带 seq_id + pos，不要求按序列排序。</span></div>
+  <div class="code-box"><span class="cm">// mask：src/llama-kv-cache.cpp:1528 set_input_kq_mask_impl</span>
+<span class="kw">for</span> (query i, cell j) {
+  <span class="kw">if</span> (cells.is_empty(j))         mask = -INF;  <span class="cm">// :1617 空槽</span>
+  <span class="kw">if</span> (!cells.seq_has(j, seq_id)) mask = -INF;  <span class="cm">// :1622 跨序列</span>
+  <span class="kw">if</span> (causal &amp;&amp; p0 &gt; p1)         mask = -INF;  <span class="cm">// :1639 未来</span>
+  <span class="kw">else</span>                          mask = 0;     <span class="cm">// 可见</span>
+}
+<span class="cm">// seq_cp 共享过的 cell 位集含多个 seq，才会互相可见。</span></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var COL = { A: '#e15759', B: '#4e79a7', C: '#59a14f', D: '#f28e2b' };
+  var SLOT = { A: 0, B: 1, C: 2, D: 2 };
+
+  // 每个 step：batch 条目 + 事件说明
+  var STEPS = [
+    {
+      name: 'prefill',
+      batch: [
+        { seq: 'A', tok: 33, pos: 0, logits: 0 }, { seq: 'A', tok: 34, pos: 1, logits: 0 }, { seq: 'A', tok: 35, pos: 2, logits: 1 },
+        { seq: 'B', tok: 42, pos: 0, logits: 0 }, { seq: 'B', tok: 43, pos: 1, logits: 0 }, { seq: 'B', tok: 44, pos: 2, logits: 0 }, { seq: 'B', tok: 45, pos: 3, logits: 1 },
+        { seq: 'C', tok: 99, pos: 0, logits: 1 }
+      ],
+      events: ['A/B/C 进入 slot 0/1/2（slot.id = seq_id），一轮装下 8 个 token', '每个 prompt 只有尾 token 需要 logits']
+    },
+    {
+      name: 'decode 1',
+      batch: [
+        { seq: 'A', tok: 101, pos: 3, logits: 1 },
+        { seq: 'B', tok: 201, pos: 4, logits: 1 },
+        { seq: 'C', tok: 301, pos: 1, logits: 1 }
+      ],
+      events: ['每个活跃 slot 加 1 个 token；pos 起点就是各自 prompt 长度 3/4/1']
+    },
+    {
+      name: 'decode 2',
+      batch: [
+        { seq: 'A', tok: 102, pos: 4, logits: 1 },
+        { seq: 'B', tok: 202, pos: 5, logits: 1 },
+        { seq: 'C', tok: 302, pos: 2, logits: 1 }
+      ],
+      events: ['C 生成满 n_predict，本步结束后 slot 2 释放']
+    },
+    {
+      name: 'decode 3 + D prefill',
+      batch: [
+        { seq: 'A', tok: 103, pos: 5, logits: 1 },
+        { seq: 'B', tok: 203, pos: 6, logits: 1 },
+        { seq: 'D', tok: 70, pos: 0, logits: 0 },
+        { seq: 'D', tok: 71, pos: 1, logits: 1 }
+      ],
+      events: ['D 补上空出的 slot 2；它的 2 个 prompt token 与 A/B 的 decode token 进同一个 batch', 'continuous batching：不等待 batch 清空']
+    },
+    {
+      name: 'decode 4',
+      batch: [
+        { seq: 'A', tok: 104, pos: 6, logits: 1 },
+        { seq: 'B', tok: 204, pos: 7, logits: 1 },
+        { seq: 'D', tok: 303, pos: 2, logits: 1 }
+      ],
+      events: ['A 达到 n_predict，本步结束后 slot 0 释放']
+    },
+    {
+      name: 'decode 5',
+      batch: [
+        { seq: 'B', tok: 205, pos: 8, logits: 1 },
+        { seq: 'D', tok: 304, pos: 3, logits: 1 }
+      ],
+      events: ['B 在本步生成最后一个 token，结束后释放 slot；此后只剩 D']
+    }
+  ];
+
+  // 累积 KV cells：按 step 顺序 append
+  var CELLS = [];
+  var CUM = [];   // cum[s] = 到第 s 步结束时的 cell 数
+  (function () {
+    var n = 0;
+    STEPS.forEach(function (st) {
+      st.batch.forEach(function (b) {
+        CELLS.push({ seq: b.seq, pos: b.pos, tok: b.tok });
+        n++;
+      });
+      CUM.push(n);
+    });
+  })();
+
+  var step = 0;
+  var playing = false;
+  var timer = null;
+
+  function cellsSoFar() { return CUM[step]; }
+
+  function esc(s) { return String(s); }
+
+  function render() {
+    var st = STEPS[step];
+    document.getElementById('stepLabel').textContent = 'step ' + step + ' / ' + (STEPS.length - 1) + '（' + st.name + '）';
+    document.getElementById('stagebar').textContent =
+      'step ' + step + '：' + st.events.join('；') + '。batch 内 token 数 = ' + st.batch.length +
+      '，KV cell 累计 ' + cellsSoFar() + ' 个。';
+
+    // batch 表
+    var tb = document.querySelector('#batchTab tbody');
+    var html = '';
+    st.batch.forEach(function (b) {
+      html += '<tr>' +
+        '<td>' + b.tok + '</td>' +
+        '<td style="color:' + COL[b.seq] + ';font-weight:600">' + b.seq + '</td>' +
+        '<td>' + b.pos + '</td>' +
+        '<td>' + (b.logits ? '1' : '0') + '</td>' +
+        '</tr>';
+    });
+    tb.innerHTML = html;
+
+    // slots
+    var slotHost = document.getElementById('slots');
+    var slots = ['idle', 'idle', 'idle'];
+    var active = {};
+    st.batch.forEach(function (b) { active[b.seq] = true; });
+    ['A', 'B', 'C', 'D'].forEach(function (s) {
+      // 只在当前 step 活跃的 seq 占用 slot；C 在 step<=2，D 在 step>=3
+      if (active[s]) slots[SLOT[s]] = s;
+    });
+    var sh = '';
+    slots.forEach(function (s, i) {
+      if (s === 'idle') {
+        sh += '<div class="slot"><div class="sid">slot ' + i + '</div><div class="st">IDLE</div></div>';
+      } else {
+        sh += '<div class="slot" style="border-color:' + COL[s] + '">' +
+          '<div class="sid" style="color:' + COL[s] + '">slot ' + i + ' -&gt; seq ' + s + '</div>' +
+          '<div class="st">pos ' + rangePos(st, s) + '</div></div>';
+      }
+    });
+    slotHost.innerHTML = sh;
+
+    // 事件
+    var ev = document.getElementById('events');
+    ev.innerHTML = '<ul style="margin:4px 0 0 18px;padding:0">' +
+      st.events.map(function (e) { return '<li>' + e + '</li>'; }).join('') + '</ul>';
+
+    // KV strip
+    var kv = document.getElementById('kvstrip');
+    var kh = '';
+    var n = cellsSoFar();
+    for (var i = 0; i < n; i++) {
+      var c = CELLS[i];
+      kh += '<div class="kv" title="cell ' + i + ' / seq ' + c.seq + ' / pos ' + c.pos + ' / tok ' + c.tok + '"' +
+        ' style="background:' + COL[c.seq] + '33;border-color:' + COL[c.seq] + '">' +
+        '<b style="color:' + COL[c.seq] + '">' + c.seq + c.pos + '</b>' +
+        '<span>' + i + '</span></div>';
+    }
+    kv.innerHTML = kh;
+
+    var lg = document.getElementById('kvlegend');
+    lg.innerHTML = ['A', 'B', 'C', 'D'].map(function (s) {
+      return '<span><span class="dot" style="background:' + COL[s] + '"></span>' + s + '</span>';
+    }).join('') + '<span class="note">格内上排 seq+pos，下排 cell 序号</span>';
+
+    // mask
+    renderMask(st, n);
+    renderTimeline();
+  }
+
+  function rangePos(st, s) {
+    var ps = st.batch.filter(function (b) { return b.seq === s; }).map(function (b) { return b.pos; });
+    if (!ps.length) return '-';
+    return ps.length === 1 ? String(ps[0]) : ps[0] + '..' + ps[ps.length - 1];
+  }
+
+  function renderMask(st, nCells) {
+    var html = '<table class="mask"><thead><tr><th>query \\ cell</th>';
+    for (var j = 0; j < nCells; j++) {
+      html += '<th style="color:' + COL[CELLS[j].seq] + '">' + CELLS[j].seq + CELLS[j].pos + '</th>';
+    }
+    html += '</tr></thead><tbody>';
+    st.batch.forEach(function (b) {
+      html += '<tr><td class="rowlab" style="color:' + COL[b.seq] + '">' + b.seq + '@' + b.pos + '</td>';
+      for (var j2 = 0; j2 < nCells; j2++) {
+        var c = CELLS[j2];
+        var kept = (c.seq === b.seq) && (c.pos <= b.pos);
+        html += '<td class="' + (kept ? 'kept' : 'drop') + '">' + (kept ? '0' : 'x') + '</td>';
+      }
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    document.getElementById('maskwrap').innerHTML = html;
+  }
+
+  function renderTimeline() {
+    var seqs = ['A', 'B', 'C', 'D'];
+    var html = '<table class="tl"><thead><tr><th>seq \\ step</th>';
+    for (var s = 0; s < STEPS.length; s++) html += '<th>' + s + '</th>';
+    html += '</tr></thead><tbody>';
+    seqs.forEach(function (q) {
+      html += '<tr><th style="color:' + COL[q] + '">' + q + '</th>';
+      for (var s2 = 0; s2 < STEPS.length; s2++) {
+        var cnt = STEPS[s2].batch.filter(function (b) { return b.seq === q; }).length;
+        if (cnt > 0) {
+          html += '<td class="on" style="background:' + COL[q] + '">' + cnt + '</td>';
+        } else {
+          html += '<td class="off">.</td>';
+        }
+      }
+      html += '</tr>';
+    });
+    html += '</tbody></table>';
+    document.getElementById('timeline').innerHTML = html;
+  }
+
+  function clearTimer() {
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+
+  function playSeq() {
+    clearTimer();
+    playing = true;
+    document.getElementById('playBtn').textContent = '暂停';
+    document.getElementById('playBtn').classList.add('on');
+    step = 0; render();
+    timer = setInterval(function () {
+      if (step >= STEPS.length - 1) {
+        clearTimer();
+        playing = false;
+        document.getElementById('playBtn').textContent = '播放';
+        document.getElementById('playBtn').classList.remove('on');
+        return;
+      }
+      step++;
+      render();
+    }, 2400);
+  }
+
+  function togglePlay() {
+    if (playing) {
+      clearTimer(); playing = false;
+      document.getElementById('playBtn').textContent = '播放';
+      document.getElementById('playBtn').classList.remove('on');
+    } else {
+      playSeq();
+    }
+  }
+
+  function stopPlaying() {
+    clearTimer(); playing = false;
+    document.getElementById('playBtn').textContent = '播放';
+    document.getElementById('playBtn').classList.remove('on');
+  }
+
+  document.getElementById('playBtn').addEventListener('click', togglePlay);
+  document.getElementById('resetBtn').addEventListener('click', function () {
+    stopPlaying(); step = 0; render();
+  });
+  document.getElementById('prevBtn').addEventListener('click', function () {
+    stopPlaying(); if (step > 0) step--; render();
+  });
+  document.getElementById('nextBtn').addEventListener('click', function () {
+    stopPlaying(); if (step < STEPS.length - 1) step++; render();
+  });
+
+  render();
+  playSeq();
+})();
+</script>
+</body>
+</html>

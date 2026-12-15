@@ -43,6 +43,16 @@
 - [20-精读-嵌入与重排.md](20-%E7%B2%BE%E8%AF%BB-%E5%B5%8C%E5%85%A5%E4%B8%8E%E9%87%8D%E6%8E%92.md) - 精读：pooling 五种、embedding 提取/归一化、rerank 分类头与 prompt 拼接
 - [开发手册-构建与运行.md](%E5%BC%80%E5%8F%91%E6%89%8B%E5%86%8C-%E6%9E%84%E5%BB%BA%E4%B8%8E%E8%BF%90%E8%A1%8C.md) - 实操：构建/运行 CLI 与 server/常见调试
 
+## 动画 demo
+
+交互式 HTML 动画统一放 [demos/](demos/)，命名 `<章节号>-<主题>.html`，并与对应笔记互相链接。
+
+- [demos/00d-c6-chunk-demo.html](demos/00d-c6-chunk-demo.html) - mul_mat 瓦片调度：矩阵切片 + 动态领取 + 内存布局 + 每线程代码代入（配 00d C6.1）
+- [demos/02-attention-demo.html](demos/02-attention-demo.html) - Attention 四步：分数 -> 因果掩码 -> 逐行 softmax -> 加权 V（配 02）
+- [demos/03-moe-demo.html](demos/03-moe-demo.html) - MoE 路由：router -> top-k -> 分派图 -> 加权合并（配 03）
+- [demos/05-sampler-chain-demo.html](demos/05-sampler-chain-demo.html) - 采样器链：top_k / top_p / temperature 变形与抽签，参数可拖（配 05）
+- [demos/16-batch-demo.html](demos/16-batch-demo.html) - 多序列合批：batch 组成、KV cell 归属、跨序列 mask、continuous batching 补位（配 16）
+
 ## 读者前置缺口清单
 - 针对"LLM 初学者 + 半基础数学"读者的缺口 TODO（数学/理论/工程逐条补强 + 按笔记映射）。当前缺口分析见 [复审报告](%E5%A4%8D%E5%AE%A1%E6%8A%A5%E5%91%8A-%E7%BC%BA%E5%8F%A3%E4%B8%8E%E8%A1%A5%E5%BC%BA%E8%B7%AF%E7%BA%BF.md)
 

@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>02 Attention：打分 -> 掩码 -> softmax -> 加权 V</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; padding: 20px 24px 40px;
+    background: #fafafa; color: #222;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 26px 0 8px; }
+  p { line-height: 1.7; margin: 6px 0; color: #333; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { margin: 0; }
+  .intro { max-width: 1020px; }
+  .note { font-size: 12px; color: #777; }
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+  button {
+    font-size: 13px; padding: 6px 14px; border: 1px solid #bbb; border-radius: 6px;
+    background: #fff; cursor: pointer;
+  }
+  button:hover { background: #f0f0f0; }
+  button.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .stagebar {
+    max-width: 1020px; background: #eef4fb; border: 1px solid #c9dcf3; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; color: #234; margin-bottom: 14px;
+  }
+  .main { display: flex; gap: 22px; flex-wrap: wrap; align-items: flex-start; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; }
+  .matrices { display: flex; gap: 18px; flex-wrap: wrap; }
+  .mblock { }
+  .mtitle { font-size: 12px; color: #555; margin-bottom: 6px; }
+  .mtitle b { color: #222; }
+  .mtable { display: grid; gap: 3px; }
+  .cell {
+    width: 54px; height: 40px; border-radius: 5px; border: 1px solid #e0e0e0;
+    display: flex; align-items: center; justify-content: center;
+    font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 13px;
+    transition: background .3s, color .3s;
+  }
+  .cell.hdr { border: 0; background: transparent; font-size: 11px; color: #888; height: 18px; width: 54px; }
+  .cell.hdr.corner { }
+  .cell.masked { background: #333; color: #999; }
+  .cell.rowhi { outline: 2px solid #2b6cb0; outline-offset: -2px; }
+  .cell.dim { opacity: .35; }
+  .cell.alpha { background: #fff; }
+  .cell.zero { color: #aaa; }
+  .detail { flex: 1; min-width: 380px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 8px; }
+  .chip {
+    font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 12px;
+    background: #f4f4f4; border: 1px solid #ddd; border-radius: 5px; padding: 3px 8px;
+  }
+  .chip b { color: #2b6cb0; }
+  .chip.hot { background: #fff3e0; border-color: #f0b46e; }
+  .formula { font-size: 13px; color: #444; margin: 6px 0; font-family: "SF Mono", Consolas, Menlo, monospace; }
+  .contrib { margin: 6px 0; }
+  .rowline {
+    display: flex; align-items: center; gap: 8px; font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 12px; margin: 4px 0;
+  }
+  .rowline .bar { height: 12px; border-radius: 3px; }
+  .rowline .tag { width: 74px; color: #555; }
+  .rowline .val { width: 190px; color: #333; }
+  canvas { display: block; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: #555; margin-top: 6px; flex-wrap: wrap; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 5px; vertical-align: -1px; }
+  .code-grid { display: flex; gap: 16px; flex-wrap: wrap; max-width: 1120px; }
+  .code-box {
+    background: #1e1e1e; color: #d4d4d4; font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.6; border-radius: 8px; padding: 12px 14px;
+    flex: 1; min-width: 460px; overflow-x: auto; white-space: pre;
+  }
+  .code-box .cm { color: #6a9955; }
+  .code-box .kw { color: #569cd6; }
+  .code-box .ty { color: #4ec9b0; }
+  .code-box .num { color: #b5cea8; }
+</style>
+</head>
+<body>
+
+<h1>02 Attention：打分 -&gt; 掩码 -&gt; softmax -&gt; 加权 V</h1>
+<div class="intro">
+  <p>
+    L=3 个 token，单头。这里直接给已经缩放好的分数 <code>s_ij = (q_i . k_j) / sqrt(d)</code>（d 在点积里被消掉，形状 [3,3]）。
+    因果掩码 <code>M</code> 是下三角：<code>j &gt; i</code> 的位置填 <code>-inf</code>。
+    softmax 用 max-shift（每行减行最大）保证不溢出。最后 <code>out_i = sum_j alpha_ij * V_j</code>，是 V 向量的凸组合。
+    数值与笔记 <code>02-精读-Attention构图.md</code> 的 3x3 例子一致。
+  </p>
+  <p>点击矩阵任意一行可以切换选中的 query；也可以按「播放」自动走完整流程。</p>
+</div>
+
+<div class="controls">
+  <button id="playBtn" class="on">播放</button>
+  <button id="resetBtn">重置</button>
+  <span style="font-size:12px;color:#666">直接跳转：</span>
+  <button data-stage="0">1 打分</button>
+  <button data-stage="1">2 掩码</button>
+  <button data-stage="2">3 softmax</button>
+  <button data-stage="3">4 加权 V</button>
+</div>
+<div class="stagebar" id="stagebar"></div>
+
+<div class="main">
+  <div class="card">
+    <div class="matrices">
+      <div class="mblock">
+        <div class="mtitle">分数 <b>S</b> [3,3]</div>
+        <div class="mtable" id="matS"></div>
+      </div>
+      <div class="mblock">
+        <div class="mtitle">因果掩码 <b>M</b></div>
+        <div class="mtable" id="matM"></div>
+      </div>
+      <div class="mblock">
+        <div class="mtitle">权重 <b>alpha = softmax(S+M)</b></div>
+        <div class="mtable" id="matA"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="detail card">
+    <div style="font-size:13px;color:#555;margin-bottom:6px">当前 query：<b id="rowName">q0</b></div>
+    <div id="detailBody" style="font-size:13px"></div>
+    <div id="plotWrap" style="margin-top:10px;display:none">
+      <canvas id="plot" width="380" height="260"></canvas>
+      <div class="legend">
+        <span><span class="dot" style="background:#4e79a7"></span>V0</span>
+        <span><span class="dot" style="background:#59a14f"></span>V1</span>
+        <span><span class="dot" style="background:#f28e2b"></span>V2</span>
+        <span><span class="dot" style="background:#e15759"></span>out_i</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="code-grid" style="margin-top:18px">
+  <div class="code-box"><span class="cm">// src/llama-graph.cpp:2066 build_attn_mha（经典路径）</span>
+<span class="ty">ggml_tensor</span> * kq = ggml_mul_mat(ctx0, k, q);   <span class="cm">// :2132  s_ij = k_j . q_i</span>
+ggml_mul_mat_set_prec(kq, GGML_PREC_F32);          <span class="cm">// :2137  F32，防 exp 溢出</span>
+
+<span class="cm">// :2166  kq_scale = 1/sqrt(d)，掩码在 softmax 前加上</span>
+kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, ...);
+
+<span class="ty">ggml_tensor</span> * kqv = ggml_mul_mat(ctx0, v, kq);  <span class="cm">// :2176  out_i = sum_j alpha_ij * V_j</span></div>
+  <div class="code-box"><span class="cm">// 掩码填充：src/llama-kv-cache.cpp:1528 set_input_kq_mask_impl</span>
+<span class="kw">if</span> (cells.is_empty(j))            { drop; }  <span class="cm">// :1617  空槽</span>
+<span class="kw">if</span> (!cells.seq_has(j, seq_id))    { drop; }  <span class="cm">// :1622  跨序列隔离</span>
+<span class="kw">if</span> (causal &amp;&amp; p0 &gt; p1)            { drop; }  <span class="cm">// :1639  未来位置</span>
+<span class="cm">// drop = 写 -INFINITY，keep = 写 0.0f</span>
+
+<span class="cm">// 本页数据（L=3）：</span>
+S = [[<span class="num">1</span>,<span class="num">5</span>,<span class="num">2</span>],
+     [<span class="num">0.5</span>,<span class="num">3</span>,<span class="num">4</span>],
+     [<span class="num">2</span>,<span class="num">1</span>,<span class="num">6</span>]]</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var S = [[1.0, 5.0, 2.0], [0.5, 3.0, 4.0], [2.0, 1.0, 6.0]];
+  var V = [[10.0, 0.0], [0.0, 10.0], [1.0, 1.0]];
+  var N = 3;
+  var INF = -Infinity;
+
+  function masked(i, j) { return j > i; }
+
+  // max-shift softmax（-inf 的 exp 记 0）
+  function softmaxRow(vals) {
+    var m = -Infinity, k;
+    for (k = 0; k < vals.length; k++) if (vals[k] > m) m = vals[k];
+    var ex = [], sum = 0;
+    for (k = 0; k < vals.length; k++) {
+      var e = vals[k] === INF ? 0 : Math.exp(vals[k] - m);
+      ex.push(e); sum += e;
+    }
+    return { m: m, ex: ex, sum: sum, alpha: ex.map(function (e) { return e / sum; }) };
+  }
+
+  var rows = [];
+  (function () {
+    for (var i = 0; i < N; i++) {
+      var p = [];
+      for (var j = 0; j < N; j++) p.push(masked(i, j) ? INF : S[i][j]);
+      rows.push(softmaxRow(p));
+    }
+  })();
+
+  function outVec(i) {
+    var o = [0, 0];
+    for (var j = 0; j < N; j++) {
+      o[0] += rows[i].alpha[j] * V[j][0];
+      o[1] += rows[i].alpha[j] * V[j][1];
+    }
+    return o;
+  }
+
+  var stage = 0;
+  var selRow = 0;
+  var playing = true;
+  var timers = [];
+  var plotAnim = null;
+
+  var stageText = [
+    '阶段 1：打分。s_ij = (q_i . k_j) / sqrt(d)。行 = query，列 = key。',
+    '阶段 2：加因果掩码。query i 只能看 key j <= i；未来位置写 -inf，softmax 里 exp(-inf)=0，不参与归一化。',
+    '阶段 3：逐行 max-shift softmax。每行减行最大 m，再 exp、归一化；每一行 alpha 之和为 1。',
+    '阶段 4：加权 V。out_i = sum_j alpha_ij * V_j，是 V0..V2 的凸组合（非负、和为 1）。'
+  ];
+
+  var matS = document.getElementById('matS');
+  var matM = document.getElementById('matM');
+  var matA = document.getElementById('matA');
+  var stagebar = document.getElementById('stagebar');
+  var detailBody = document.getElementById('detailBody');
+  var rowName = document.getElementById('rowName');
+  var plotWrap = document.getElementById('plotWrap');
+  var plot = document.getElementById('plot');
+  var playBtn = document.getElementById('playBtn');
+
+  function fmt(x, d) {
+    if (x === INF) return '-inf';
+    var s = x.toFixed(d === undefined ? 3 : d);
+    if (s === '-0.000') s = '0.000';
+    return s;
+  }
+
+  function heatColor(v) {
+    // S 的范围 0..6，映射到蓝 -> 浅黄 -> 红
+    var t = Math.max(0, Math.min(1, v / 6));
+    var r = Math.round(220 * t + 235 * (1 - t));
+    var g = Math.round(90 * t + 240 * (1 - t));
+    var b = Math.round(60 * t + 200 * (1 - t));
+    return 'rgb(' + r + ',' + g + ',' + b + ')';
+  }
+
+  function buildMatrix(el, kind) {
+    var html = '';
+    html += '<div class="cell hdr"></div>';
+    for (var j = 0; j < N; j++) html += '<div class="cell hdr">k' + j + '</div>';
+    for (var i = 0; i < N; i++) {
+      html += '<div class="cell hdr">q' + i + '</div>';
+      for (var j2 = 0; j2 < N; j2++) {
+        html += '<div class="cell" data-kind="' + kind + '" data-i="' + i + '" data-j="' + j2 + '"></div>';
+      }
+    }
+    el.innerHTML = html;
+    el.style.gridTemplateColumns = '40px repeat(' + N + ', 54px)';
+    el.addEventListener('click', function (ev) {
+      var c = ev.target.closest ? ev.target.closest('.cell') : null;
+      if (!c || c.getAttribute('data-i') === null) return;
+      selRow = Number(c.getAttribute('data-i'));
+      render();
+    });
+  }
+
+  function render() {
+    stagebar.textContent = stageText[stage];
+    rowName.textContent = 'q' + selRow;
+
+    // S 矩阵
+    matS.querySelectorAll('.cell[data-kind="s"]').forEach(function (c) {
+      var i = Number(c.getAttribute('data-i')), j = Number(c.getAttribute('data-j'));
+      c.className = 'cell';
+      c.style.background = ''; c.style.color = '';
+      if (stage >= 1 && masked(i, j)) {
+        c.textContent = '-inf';
+        c.classList.add('masked');
+      } else {
+        c.textContent = fmt(S[i][j], 1);
+        c.style.background = heatColor(S[i][j]);
+      }
+      if (i === selRow) c.classList.add('rowhi');
+      if (stage === 0 && i !== selRow) c.classList.add('dim');
+    });
+
+    // M 矩阵
+    matM.querySelectorAll('.cell[data-kind="m"]').forEach(function (c) {
+      var i = Number(c.getAttribute('data-i')), j = Number(c.getAttribute('data-j'));
+      c.className = 'cell';
+      c.style.background = ''; c.style.color = '';
+      c.textContent = masked(i, j) ? '-inf' : '0';
+      if (masked(i, j)) c.classList.add('masked'); else c.classList.add('zero');
+      if (i === selRow) c.classList.add('rowhi');
+      if (stage < 1) c.classList.add('dim');
+    });
+
+    // alpha 矩阵
+    matA.querySelectorAll('.cell[data-kind="a"]').forEach(function (c) {
+      var i = Number(c.getAttribute('data-i')), j = Number(c.getAttribute('data-j'));
+      c.className = 'cell';
+      c.style.background = ''; c.style.color = '';
+      if (stage < 2) {
+        c.textContent = '?';
+        c.classList.add('dim');
+      } else {
+        var a = rows[i].alpha[j];
+        c.textContent = fmt(a, 4);
+        if (masked(i, j)) c.classList.add('masked');
+        else {
+          var t = Math.min(1, a * 1.05);
+          c.style.background = 'rgba(43,108,176,' + (0.10 + 0.55 * t) + ')';
+          c.style.color = a > 0.45 ? '#fff' : '#222';
+        }
+      }
+      if (i === selRow) c.classList.add('rowhi');
+    });
+
+    renderDetail();
+    renderPlot(stage === 3 ? 1 : 0);
+  }
+
+  function renderDetail() {
+    var i = selRow;
+    var r = rows[i];
+    var html = '';
+
+    if (stage === 0) {
+      html += '<div class="formula">raw row q' + i + ': [' +
+        S[i].filter(function (_, j) { return j <= i; }).map(function (v) { return fmt(v, 1); }).join(', ') +
+        (i < N - 1 ? ', ...(未来位置还没被屏蔽)' : '') + ']</div>';
+      html += '<div class="note">下一步给未来位置加 -inf。</div>';
+    } else if (stage === 1) {
+      html += '<div class="formula">P = S + M，row q' + i + ': [';
+      for (var j = 0; j < N; j++) {
+        html += fmt(masked(i, j) ? INF : S[i][j], 1) + (j < N - 1 ? ', ' : '');
+      }
+      html += ']</div>';
+      html += '<div class="note">-inf 在 exp 后是 0，不参与分母。</div>';
+    } else if (stage === 2) {
+      html += '<div class="formula">m = max_j P_ij = ' + fmt(r.m, 1) + '</div>';
+      html += '<div class="chips">';
+      for (var j2 = 0; j2 < N; j2++) {
+        var pv = masked(i, j2) ? INF : S[i][j2];
+        html += '<span class="chip">p' + j2 + '=' + fmt(pv, 1) + ' -&gt; exp=' + fmt(r.ex[j2], 4) + '</span>';
+      }
+      html += '<span class="chip hot">sum = ' + fmt(r.sum, 4) + '</span></div>';
+      html += '<div class="chips">';
+      for (var j3 = 0; j3 < N; j3++) {
+        html += '<span class="chip">alpha' + j3 + '=' + fmt(r.alpha[j3], 4) + '</span>';
+      }
+      html += '</div><div class="note">注意每一行 sum_j alpha_ij = 1。</div>';
+    } else {
+      var o = outVec(i);
+      html += '<div class="formula">out_' + i + ' = ';
+      var parts = [];
+      for (var j4 = 0; j4 < N; j4++) {
+        if (r.alpha[j4] > 1e-9) parts.push(fmt(r.alpha[j4], 4) + ' * V' + j4);
+      }
+      html += parts.join(' + ') + '</div>';
+
+      var colors = ['#4e79a7', '#59a14f', '#f28e2b'];
+      html += '<div class="contrib">';
+      for (var j5 = 0; j5 < N; j5++) {
+        var w = r.alpha[j5];
+        html += '<div class="rowline">' +
+          '<span class="tag">alpha' + j5 + '=' + fmt(w, 4) + '</span>' +
+          '<span class="bar" style="width:' + Math.round(w * 150) + 'px;background:' + colors[j5] + '"></span>' +
+          '<span class="val">' + fmt(w, 4) + ' * V' + j5 +
+          ' = [' + fmt(w * V[j5][0], 2) + ', ' + fmt(w * V[j5][1], 2) + ']</span>' +
+          '</div>';
+      }
+      html += '</div>';
+      html += '<div class="formula">out_' + i + ' = [' + fmt(o[0], 2) + ', ' + fmt(o[1], 2) + ']</div>';
+      html += '<div class="note">V0=[10,0], V1=[0,10], V2=[1,1]；凸组合永远落在三个 V 张成的三角形内。</div>';
+    }
+
+    detailBody.innerHTML = html;
+    plotWrap.style.display = stage === 3 ? 'block' : 'none';
+  }
+
+  // ---- 2D 向量图：从原点累加 alpha_j * V_j ----
+  var plotProgress = 1;
+  var plotStart = 0;
+
+  function renderPlot(p) {
+    if (stage !== 3) return;
+    var g = plot.getContext('2d');
+    var W = plot.width, H = plot.height;
+    g.clearRect(0, 0, W, H);
+
+    var maxV = 10.5;
+    var pad = 34;
+    function X(x) { return pad + (x / maxV) * (W - pad - 16); }
+    function Y(y) { return H - pad - (y / maxV) * (H - pad - 16); }
+
+    g.strokeStyle = '#eee';
+    g.lineWidth = 1;
+    for (var t = 0; t <= 10; t += 2) {
+      g.beginPath(); g.moveTo(X(t), Y(0)); g.lineTo(X(t), Y(maxV)); g.stroke();
+      g.beginPath(); g.moveTo(X(0), Y(t)); g.lineTo(X(maxV), Y(t)); g.stroke();
+    }
+    g.strokeStyle = '#bbb';
+    g.beginPath(); g.moveTo(X(0), Y(0)); g.lineTo(X(maxV), Y(0)); g.stroke();
+    g.beginPath(); g.moveTo(X(0), Y(0)); g.lineTo(X(0), Y(maxV)); g.stroke();
+    g.fillStyle = '#888';
+    g.font = '10px sans-serif';
+    g.fillText('x', W - 14, Y(0) + 4);
+    g.fillText('y', X(0) - 4, 12);
+
+    var i = selRow, r = rows[i];
+    var colors = ['#4e79a7', '#59a14f', '#f28e2b'];
+
+    // 累计路径：origin -> +a0*V0 -> +a1*V1 -> +a2*V2
+    var pts = [[0, 0]];
+    var acc = [0, 0];
+    for (var j = 0; j < N; j++) {
+      acc = [acc[0] + r.alpha[j] * V[j][0], acc[1] + r.alpha[j] * V[j][1]];
+      pts.push([acc[0], acc[1]]);
+    }
+
+    var nseg = pts.length - 1;
+    for (var s2 = 0; s2 < nseg; s2++) {
+      var f = Math.max(0, Math.min(1, p * nseg - s2));
+      if (f <= 0) break;
+      var a = pts[s2], b = pts[s2 + 1];
+      var bx = a[0] + (b[0] - a[0]) * f;
+      var by = a[1] + (b[1] - a[1]) * f;
+      g.strokeStyle = colors[s2];
+      g.lineWidth = 2;
+      g.beginPath(); g.moveTo(X(a[0]), Y(a[1])); g.lineTo(X(bx), Y(by)); g.stroke();
+      // 箭头
+      g.fillStyle = colors[s2];
+      g.beginPath(); g.arc(X(bx), Y(by), 3, 0, 2 * Math.PI); g.fill();
+    }
+
+    // V 点
+    for (var j2 = 0; j2 < N; j2++) {
+      g.fillStyle = colors[j2];
+      g.beginPath(); g.arc(X(V[j2][0]), Y(V[j2][1]), 5, 0, 2 * Math.PI); g.fill();
+      g.fillStyle = '#555';
+      g.font = '11px sans-serif';
+      g.fillText('V' + j2, X(V[j2][0]) + 7, Y(V[j2][1]) + 4);
+    }
+
+    // out 点
+    var o = outVec(i);
+    g.fillStyle = '#e15759';
+    g.beginPath(); g.arc(X(o[0]), Y(o[1]), 6, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = '#333';
+    g.fillText('out' + i, X(o[0]) + 8, Y(o[1]) - 6);
+  }
+
+  function animatePlot() {
+    if (plotAnim) cancelAnimationFrame(plotAnim);
+    var t0 = performance.now();
+    plotProgress = 0;
+    function step(ts) {
+      var p = Math.min(1, (ts - t0) / 1100);
+      renderPlot(p);
+      if (p < 1) plotAnim = requestAnimationFrame(step);
+      else plotProgress = 1;
+    }
+    plotAnim = requestAnimationFrame(step);
+  }
+
+  // ---- 播放 ----
+  function clearTimers() {
+    timers.forEach(function (t) { clearTimeout(t); });
+    timers = [];
+  }
+
+  function goStage(s) {
+    stage = s;
+    render();
+    if (s === 3) animatePlot();
+  }
+
+  function playSeq() {
+    clearTimers();
+    stage = 0; selRow = 0; render();
+    var plan = [
+      [900, function () { goStage(1); }],
+      [2100, function () { goStage(2); selRow = 0; render(); }],
+      [4300, function () { selRow = 1; render(); }],
+      [6400, function () { selRow = 2; render(); }],
+      [8600, function () { goStage(3); selRow = 0; render(); animatePlot(); }],
+      [10800, function () { selRow = 1; render(); animatePlot(); }],
+      [13000, function () { selRow = 2; render(); animatePlot(); }],
+      [15200, function () { playing = false; playBtn.textContent = '播放'; playBtn.classList.remove('on'); }]
+    ];
+    plan.forEach(function (it) {
+      timers.push(setTimeout(function () { if (playing) it[1](); }, it[0]));
+    });
+    playing = true;
+    playBtn.textContent = '暂停';
+    playBtn.classList.add('on');
+  }
+
+  function togglePlay() {
+    if (playing) {
+      playing = false;
+      clearTimers();
+      playBtn.textContent = '播放';
+      playBtn.classList.remove('on');
+    } else {
+      playSeq();
+    }
+  }
+
+  function reset() {
+    playing = false;
+    clearTimers();
+    stage = 0; selRow = 0;
+    render();
+    playBtn.textContent = '播放';
+    playBtn.classList.remove('on');
+  }
+
+  buildMatrix(matS, 's');
+  buildMatrix(matM, 'm');
+  buildMatrix(matA, 'a');
+
+  document.getElementById('playBtn').addEventListener('click', togglePlay);
+  document.getElementById('resetBtn').addEventListener('click', reset);
+  document.querySelectorAll('button[data-stage]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      playing = false;
+      clearTimers();
+      playBtn.textContent = '播放';
+      playBtn.classList.remove('on');
+      goStage(Number(b.getAttribute('data-stage')));
+    });
+  });
+
+  render();
+  playSeq();
+})();
+</script>
+</body>
+</html>

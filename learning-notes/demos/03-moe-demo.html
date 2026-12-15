@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>03 MoE：router -> top-k -> 专家分派 -> 加权合并</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    margin: 0; padding: 20px 24px 40px; background: #fafafa; color: #222;
+  }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
+  p { line-height: 1.7; margin: 6px 0; color: #333; }
+  code { background: #eee; padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  pre { margin: 0; }
+  .intro { max-width: 1040px; }
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 14px 0; }
+  button {
+    font-size: 13px; padding: 6px 14px; border: 1px solid #bbb; border-radius: 6px;
+    background: #fff; cursor: pointer;
+  }
+  button:hover { background: #f0f0f0; }
+  button.on { background: #2b6cb0; border-color: #2b6cb0; color: #fff; }
+  .stagebar {
+    max-width: 1040px; background: #eef4fb; border: 1px solid #c9dcf3; border-radius: 6px;
+    padding: 8px 12px; font-size: 13px; color: #234; margin-bottom: 14px;
+  }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 14px; }
+  .main { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+  .router { min-width: 340px; }
+  .rtitle { font-size: 12px; color: #555; margin-bottom: 8px; }
+  .exprow { display: flex; align-items: center; gap: 8px; margin: 5px 0; font-size: 12px; }
+  .exprow .name { width: 46px; font-family: "SF Mono", Consolas, Menlo, monospace; color: #444; }
+  .exprow .barwrap { flex: 1; background: #f2f2f2; border-radius: 4px; height: 20px; overflow: hidden; position: relative; }
+  .exprow .bar { height: 100%; background: #9db8d2; transition: width .5s, background .3s; }
+  .exprow.top .bar { background: #2b6cb0; }
+  .exprow .num { width: 150px; font-family: "SF Mono", Consolas, Menlo, monospace; color: #333; }
+  .exprow .tag { width: 46px; font-size: 11px; color: #2b6cb0; }
+  .graphwrap { flex: 1; min-width: 700px; }
+  .graph-title { font-size: 12px; color: #555; margin-bottom: 4px; }
+  svg { display: block; background: #fff; border: 1px solid #eee; border-radius: 8px; }
+  .tok { fill: #f7f7f7; stroke: #ccc; }
+  .tok-label { font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 12px; fill: #333; }
+  .exp { fill: #fff; stroke: #ddd; }
+  .exp.used { stroke-width: 2; }
+  .exp-label { font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 11px; fill: #333; }
+  .edge { stroke-width: 1; opacity: 0; transition: opacity .45s, stroke-width .45s; }
+  .edge.show { opacity: .85; }
+  .edge-w { font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 9px; fill: #666; opacity: 0; transition: opacity .45s; }
+  .edge-w.show { opacity: 1; }
+  .table { border-collapse: collapse; font-family: "SF Mono", Consolas, Menlo, monospace; font-size: 12px; }
+  .table th, .table td { border: 1px solid #e2e2e2; padding: 5px 9px; text-align: center; }
+  .table th { background: #f5f5f5; font-weight: 600; color: #555; }
+  .table td.dim { color: #bbb; }
+  .table td.hot { background: #eef4fb; }
+  .code-grid { display: flex; gap: 16px; flex-wrap: wrap; max-width: 1140px; margin-top: 18px; }
+  .code-box {
+    background: #1e1e1e; color: #d4d4d4; font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.6; border-radius: 8px; padding: 12px 14px;
+    flex: 1; min-width: 480px; overflow-x: auto; white-space: pre;
+  }
+  .code-box .cm { color: #6a9955; }
+  .code-box .kw { color: #569cd6; }
+  .code-box .ty { color: #4ec9b0; }
+  .code-box .num { color: #b5cea8; }
+  .outline { margin-top: 14px; display: flex; gap: 26px; flex-wrap: wrap; }
+  .outline .col { }
+  .note { font-size: 12px; color: #777; }
+</style>
+</head>
+<body>
+
+<h1>03 MoE：router -&gt; top-k -&gt; 专家分派 -&gt; 加权合并</h1>
+<div class="intro">
+  <p>
+    上半部分是单 token 的路由（4 专家、top-2）：gate logits <code>[0.1, 2.0, 1.5, -0.5]</code>
+    经 softmax 得 <code>[0.0814, 0.5441, 0.3300, 0.0447]</code>，选专家 1、2，权重就是这两项概率。
+    下半部分是 3 个 token、6 专家、top-2 的分派图与加权合并，和笔记 <code>03-精读-MoE-FFN构图.md</code> 的 ids 数值表一致。
+  </p>
+</div>
+
+<div class="controls">
+  <button id="playBtn" class="on">播放</button>
+  <button id="resetBtn">重置</button>
+  <span style="font-size:12px;color:#666">跳转：</span>
+  <button data-stage="0">1 路由打分</button>
+  <button data-stage="1">2 top-k 选择</button>
+  <button data-stage="2">3 分派专家</button>
+  <button data-stage="3">4 加权合并</button>
+</div>
+<div class="stagebar" id="stagebar"></div>
+
+<div class="card" style="max-width:1040px">
+  <div class="rtitle">单 token 路由：4 个专家的 logits 与 softmax 概率（top-2 = E1, E2）</div>
+  <div id="routerBars"></div>
+</div>
+
+<div class="main" style="margin-top:14px">
+  <div class="graphwrap card">
+    <div class="graph-title">3 个 token 的分派图（6 专家，top-2）：边上数字 = 归一化前的门控权重</div>
+    <svg id="svg" width="1000" height="340" viewBox="0 0 1000 340"></svg>
+  </div>
+</div>
+
+<div class="outline">
+  <div class="card">
+    <div class="rtitle">ids / weights（形状 [2,3] 与 [1,2,3]）</div>
+    <table class="table" id="tab">
+      <thead><tr><th>token</th><th>ids[0]</th><th>ids[1]</th><th>w[0]</th><th>w[1]</th><th>out</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="card" style="flex:1;min-width:300px">
+    <div class="rtitle">合并公式（专家输出取 2 维示意）</div>
+    <div id="outlines" style="font-family:'SF Mono',Consolas,Menlo,monospace;font-size:12px;line-height:1.9"></div>
+    <div class="note" style="margin-top:6px">权重一般直接取 softmax 概率（和 &lt; 1），是否再归一化由 <code>norm_w</code> 决定（:1626，部分模型开启）。</div>
+  </div>
+</div>
+
+<div class="code-grid">
+  <div class="code-box"><span class="cm">// src/llama-graph.cpp build_moe_ffn（节选）</span>
+<span class="ty">ggml_tensor</span> * logits = build_lora_mm(gate_inp, cur);  <span class="cm">// :1527 [n_expert, n_tokens]</span>
+<span class="ty">ggml_tensor</span> * probs  = ggml_soft_max(ctx0, logits);      <span class="cm">// :1541-1555</span>
+
+<span class="cm">// DeepSeek 风格组路由（:1578-1599）：先选 top 组，再选组内专家</span>
+<span class="cm">// 此处演示不开启 n_expert_groups</span>
+
+<span class="ty">ggml_tensor</span> * selected = ggml_argsort_top_k(ctx0, selection_probs, k); <span class="cm">// :1602</span>
+<span class="ty">ggml_tensor</span> * weights  = ggml_get_rows(ctx0, probs, selected);        <span class="cm">// :1615 [1,k,n_tokens]</span>
+<span class="kw">if</span> (norm_w) { weights /= ggml_sum_rows(weights); }                    <span class="cm">// :1626 可选</span>
+
+experts = build_lora_mm_id(down_exps, cur, selected, ...); <span class="cm">// :1780 每个 (t,e) 一次 GEMM</span>
+cur = ggml_mul(ctx0, experts, weights);                    <span class="cm">// :1793 加权</span></div>
+  <div class="code-box"><span class="cm">// 3 token / 6 专家 / top-2 的 ids（I32 {2,3}，内存按 token 连续）</span>
+ids (I32) =
+  e=0: [ <span class="num">2</span>,  <span class="num">0</span>,  <span class="num">5</span> ]   <span class="cm">// 每个 token 的第 0 槽专家</span>
+  e=1: [ <span class="num">4</span>,  <span class="num">2</span>,  <span class="num">1</span> ]   <span class="cm">// 第 1 槽</span>
+
+weights ({1,2,3}) =
+  e=0: [<span class="num">0.60</span>, <span class="num">0.70</span>, <span class="num">0.55</span>]
+  e=1: [<span class="num">0.40</span>, <span class="num">0.30</span>, <span class="num">0.45</span>]
+
+<span class="cm">// 同一个专家被多个 token 选中时，各做各的矩阵乘，</span>
+<span class="cm">// 除非后端做了 grouped GEMM 合并优化。</span></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var LOGITS4 = [0.1, 2.0, 1.5, -0.5];
+  var PROBS4 = (function () {
+    var m = Math.max.apply(null, LOGITS4);
+    var ex = LOGITS4.map(function (v) { return Math.exp(v - m); });
+    var s = ex.reduce(function (a, b) { return a + b; }, 0);
+    return ex.map(function (e) { return e / s; });
+  })();
+  var TOPK4 = [1, 2];
+
+  // 3 token / 6 专家 / top-2
+  var TOKENS = [
+    { id: 't0', ids: [2, 4], w: [0.60, 0.40] },
+    { id: 't1', ids: [0, 2], w: [0.70, 0.30] },
+    { id: 't2', ids: [5, 1], w: [0.55, 0.45] }
+  ];
+  var EXP = [
+    { id: 'E0', out: [1, 0] },
+    { id: 'E1', out: [0, 1] },
+    { id: 'E2', out: [1, 1] },
+    { id: 'E3', out: [2, 0] },
+    { id: 'E4', out: [0, 2] },
+    { id: 'E5', out: [1, -1] }
+  ];
+  var TCOLORS = ['#e15759', '#4e79a7', '#59a14f'];
+
+  var stage = 0;
+  var playing = false;
+  var timers = [];
+
+  var stageText = [
+    '阶段 1：gate 打分。logits = cur * W_gate，softmax 得到每个专家的概率。',
+    '阶段 2：top-k。按概率选 2 个专家（E1、E2），权重直接取这两项概率；其余专家本 token 不参与计算。',
+    '阶段 3：分派。每个 (token, 专家) 对是一次独立的专家前向；图上只画被选中的边。',
+    '阶段 4：加权合并。out_t = sum_e w[t,e] * expert_e(token_t)，沿槽位维相加。'
+  ];
+
+  function fmt(x, d) { return x.toFixed(d === undefined ? 3 : d); }
+
+  // ---- 路由面板 ----
+  function buildRouter() {
+    var host = document.getElementById('routerBars');
+    var html = '';
+    for (var e = 0; e < 4; e++) {
+      html += '<div class="exprow" data-e="' + e + '">' +
+        '<span class="name">E' + e + '</span>' +
+        '<div class="barwrap"><div class="bar" id="rb' + e + '"></div></div>' +
+        '<span class="num">logit ' + fmt(LOGITS4[e], 1) + ' -&gt; p ' + fmt(PROBS4[e], 4) + '</span>' +
+        '<span class="tag" id="rt' + e + '"></span>' +
+        '</div>';
+    }
+    host.innerHTML = html;
+  }
+
+  // ---- 分派图 ----
+  var svg = document.getElementById('svg');
+  var TOK_Y = [70, 170, 270];
+  var TOK_X = 60;
+  var EXP_X = 800;
+  var EXP_Y = [45, 95, 145, 195, 245, 295];
+  var edges = [];   // {t, e, w, line, label}
+
+  function buildGraph() {
+    var html = '';
+    // edges first (under nodes)
+    for (var t = 0; t < TOKENS.length; t++) {
+      for (var s = 0; s < 2; s++) {
+        var eIdx = TOKENS[t].ids[s];
+        var w = TOKENS[t].w[s];
+        var x1 = TOK_X + 46, y1 = TOK_Y[t];
+        var x2 = EXP_X - 8, y2 = EXP_Y[eIdx];
+        var mx = (x1 + x2) / 2;
+        html += '<path class="edge" data-t="' + t + '" data-s="' + s + '" d="M ' + x1 + ' ' + y1 +
+          ' C ' + mx + ' ' + y1 + ', ' + mx + ' ' + y2 + ', ' + x2 + ' ' + y2 + '"' +
+          ' stroke="' + TCOLORS[t] + '" fill="none"></path>';
+        html += '<text class="edge-w" data-t="' + t + '" data-s="' + s + '" x="' + (x1 + 8) + '" y="' +
+          (y1 + (s === 0 ? -8 : 14)) + '" fill="' + TCOLORS[t] + '">' +
+          fmt(w, 2) + '</text>';
+      }
+    }
+    // tokens
+    for (var i = 0; i < TOKENS.length; i++) {
+      html += '<rect class="tok" x="' + TOK_X + '" y="' + (TOK_Y[i] - 20) + '" width="46" height="40" rx="8"></rect>';
+      html += '<text class="tok-label" x="' + (TOK_X + 8) + '" y="' + (TOK_Y[i] + 5) + '">' + TOKENS[i].id + '</text>';
+      html += '<text class="tok-label" x="' + (TOK_X + 2) + '" y="' + (TOK_Y[i] + 34) + '" style="font-size:10px;fill:#888">' +
+        TOKENS[i].ids[0] + ',' + TOKENS[i].ids[1] + '</text>';
+    }
+    // experts
+    for (var e2 = 0; e2 < EXP.length; e2++) {
+      html += '<rect class="exp" id="ex' + e2 + '" x="' + EXP_X + '" y="' + (EXP_Y[e2] - 18) + '" width="92" height="36" rx="8"></rect>';
+      html += '<text class="exp-label" x="' + (EXP_X + 8) + '" y="' + (EXP_Y[e2] + 4) + '">' + EXP[e2].id +
+        ' [' + EXP[e2].out[0] + ',' + EXP[e2].out[1] + ']</text>';
+    }
+    svg.innerHTML = html;
+    edges = [];
+    svg.querySelectorAll('.edge').forEach(function (ln) {
+      edges.push({
+        line: ln,
+        label: svg.querySelector('.edge-w[data-t="' + ln.getAttribute('data-t') + '"][data-s="' + ln.getAttribute('data-s') + '"]'),
+        t: Number(ln.getAttribute('data-t')),
+        s: Number(ln.getAttribute('data-s'))
+      });
+    });
+  }
+
+  function render() {
+    document.getElementById('stagebar').textContent = stageText[stage];
+
+    // 路由条
+    for (var e = 0; e < 4; e++) {
+      var bar = document.getElementById('rb' + e);
+      var tag = document.getElementById('rt' + e);
+      var row = bar.closest('.exprow');
+      bar.style.width = Math.max(2, PROBS4[e] * 100 / 0.6 * 0.8) + '%';
+      if (stage >= 1 && TOPK4.indexOf(e) >= 0) {
+        row.classList.add('top');
+        tag.textContent = 'top-' + (TOPK4.indexOf(e) + 1);
+      } else {
+        row.classList.remove('top');
+        tag.textContent = '';
+      }
+      if (stage === 0) bar.style.background = '#9db8d2';
+    }
+
+    // 边
+    var showEdges = stage >= 2;
+    edges.forEach(function (ed) {
+      var delay = ed.t * 350 + ed.s * 120;
+      if (showEdges) {
+        ed.line.style.transitionDelay = delay + 'ms';
+        ed.label.style.transitionDelay = delay + 'ms';
+        ed.line.classList.add('show');
+        ed.label.classList.add('show');
+        var lw = 1 + 4 * TOKENS[ed.t].w[ed.s];
+        ed.line.setAttribute('stroke-width', lw.toFixed(1));
+      } else {
+        ed.line.style.transitionDelay = '0ms';
+        ed.label.style.transitionDelay = '0ms';
+        ed.line.classList.remove('show');
+        ed.label.classList.remove('show');
+      }
+    });
+
+    // 专家框
+    var used = {};
+    if (stage >= 2) {
+      TOKENS.forEach(function (t) { t.ids.forEach(function (e3) { used[e3] = true; }); });
+    }
+    for (var e4 = 0; e4 < EXP.length; e4++) {
+      var box = document.getElementById('ex' + e4);
+      if (used[e4]) {
+        box.classList.add('used');
+        box.style.stroke = '#2b6cb0';
+        box.style.fill = '#eef4fb';
+      } else {
+        box.classList.remove('used');
+        box.style.stroke = '#ddd';
+        box.style.fill = '#fff';
+      }
+    }
+
+    // 表格
+    var tbody = document.querySelector('#tab tbody');
+    var html = '';
+    for (var t2 = 0; t2 < TOKENS.length; t2++) {
+      var tk = TOKENS[t2];
+      var o = outOf(t2);
+      var dim = stage < 1;
+      var hot = stage >= 1;
+      html += '<tr>' +
+        '<td' + (dim ? ' class="dim"' : '') + '>' + tk.id + '</td>' +
+        '<td' + (hot ? ' class="hot"' : ' class="dim"') + '>' + (stage >= 1 ? tk.ids[0] : '?') + '</td>' +
+        '<td' + (hot ? ' class="hot"' : ' class="dim"') + '>' + (stage >= 1 ? tk.ids[1] : '?') + '</td>' +
+        '<td' + (hot ? ' class="hot"' : ' class="dim"') + '>' + (stage >= 1 ? fmt(tk.w[0], 2) : '?') + '</td>' +
+        '<td' + (hot ? ' class="hot"' : ' class="dim"') + '>' + (stage >= 1 ? fmt(tk.w[1], 2) : '?') + '</td>' +
+        '<td' + (stage >= 3 ? '' : ' class="dim"') + '>' + (stage >= 3 ? '[' + fmt(o[0], 2) + ', ' + fmt(o[1], 2) + ']' : '?') + '</td>' +
+        '</tr>';
+    }
+    tbody.innerHTML = html;
+
+    // 合并公式
+    var host = document.getElementById('outlines');
+    if (stage < 3) {
+      host.innerHTML = '<span style="color:#aaa">out_t = w0 * expert(ids0) + w1 * expert(ids1) ?</span>';
+    } else {
+      var lines = [];
+      for (var t3 = 0; t3 < TOKENS.length; t3++) {
+        var tk2 = TOKENS[t3], o2 = outOf(t3);
+        lines.push('out_' + t3 + ' = ' + fmt(tk2.w[0], 2) + ' * ' + EXP[tk2.ids[0]].id + '[' + EXP[tk2.ids[0]].out.join(',') + ']' +
+          ' + ' + fmt(tk2.w[1], 2) + ' * ' + EXP[tk2.ids[1]].id + '[' + EXP[tk2.ids[1]].out.join(',') + ']' +
+          ' = [' + fmt(o2[0], 2) + ', ' + fmt(o2[1], 2) + ']');
+      }
+      host.innerHTML = lines.join('<br>');
+    }
+  }
+
+  function outOf(t) {
+    var tk = TOKENS[t];
+    var o = [0, 0];
+    for (var s = 0; s < 2; s++) {
+      var e = EXP[tk.ids[s]];
+      o[0] += tk.w[s] * e.out[0];
+      o[1] += tk.w[s] * e.out[1];
+    }
+    return o;
+  }
+
+  function clearTimers() {
+    timers.forEach(function (x) { clearTimeout(x); });
+    timers = [];
+  }
+
+  function goStage(s) { stage = s; render(); }
+
+  function playSeq() {
+    clearTimers();
+    playing = true;
+    document.getElementById('playBtn').textContent = '暂停';
+    document.getElementById('playBtn').classList.add('on');
+    stage = 0; render();
+    var plan = [
+      [1800, function () { goStage(1); }],
+      [4000, function () { goStage(2); }],
+      [7200, function () { goStage(3); }],
+      [9800, function () {
+        playing = false;
+        document.getElementById('playBtn').textContent = '播放';
+        document.getElementById('playBtn').classList.remove('on');
+      }]
+    ];
+    plan.forEach(function (it) {
+      timers.push(setTimeout(function () { if (playing) it[1](); }, it[0]));
+    });
+  }
+
+  function togglePlay() {
+    if (playing) {
+      playing = false; clearTimers();
+      document.getElementById('playBtn').textContent = '播放';
+      document.getElementById('playBtn').classList.remove('on');
+    } else {
+      playSeq();
+    }
+  }
+
+  function reset() {
+    playing = false; clearTimers(); stage = 0;
+    document.getElementById('playBtn').textContent = '播放';
+    document.getElementById('playBtn').classList.remove('on');
+    render();
+  }
+
+  buildRouter();
+  buildGraph();
+  render();
+
+  document.getElementById('playBtn').addEventListener('click', togglePlay);
+  document.getElementById('resetBtn').addEventListener('click', reset);
+  document.querySelectorAll('button[data-stage]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      playing = false; clearTimers();
+      document.getElementById('playBtn').textContent = '播放';
+      document.getElementById('playBtn').classList.remove('on');
+      goStage(Number(b.getAttribute('data-stage')));
+    });
+  });
+
+  playSeq();
+})();
+</script>
+</body>
+</html>
